@@ -2,7 +2,7 @@
 #Script Name:   <devexitylib.lua>
 # Description:  <Unified RS3 helper library: utilities, waits, state, interfaces, entities, walking, dialog, sessions, GUI, prayers, necromancy, lodestones, bank, herblore, vendored Spectre libs and data tables>
 # Autor:        <Devexity>
-# Version:      <1.3.1>
+# Version:      <1.4.0>
 # Datum:        <2026.11.23>
 
 CREDITS — code in this file from other authors (see each SECTION header):
@@ -1455,10 +1455,12 @@ end
 ---@return boolean true if any listed entity is within range
 function DX.State.objectsPresent(ids, maxdist, types)
     -- GetAllObjArray1: presence must not filter on Action text (ground items have none).
-    local ok, arr = pcall(API.GetAllObjArray1, ids, maxdist or 25, types or { 0, 1, 12 })
-    if not ok or arr == nil then return false end
-    arr = stateToTable(arr)
-    return type(arr) == "table" and next(arr) ~= nil
+    return DX.Scan.get(DX.Scan.key("sp", ids, maxdist or 25, types or { 0, 1, 12 }), function()
+        local ok, arr = pcall(API.GetAllObjArray1, ids, maxdist or 25, types or { 0, 1, 12 })
+        if not ok or arr == nil then return false end
+        arr = stateToTable(arr)
+        return type(arr) == "table" and next(arr) ~= nil
+    end)
 end
 
 local StateTracker = {}
@@ -2640,6 +2642,57 @@ function DX.Vars.isSetInOrder(id, ix, mask)
 end
 
 ----------------------------------------------------------------------------------------------------
+--# SECTION: DX.Scan — per-tick memoized entity scan cache
+-- GetAllObjArray* calls are full scene scans and scripts issue dozens per loop
+-- iteration (find + present + interact checks). DX.Scan memoizes results keyed
+-- by the call signature; entries live for DX.Scan.TTL ms or until flushed.
+-- DX.run flushes once per loop iteration; DX.* interact/direct wrappers flush
+-- after acting so post-action reads see the fresh scene. Custom loops should
+-- call DX.Scan.flush() at the top of each iteration.
+----------------------------------------------------------------------------------------------------
+DX.Scan = {}
+DX.Scan.TTL = 0.25 -- seconds
+
+local scanCache = {} -- key -> { t=os.clock(), v=result }
+
+---Drop every cached entry. Call at the top of each main-loop iteration.
+function DX.Scan.flush()
+    scanCache = {}
+end
+
+---Fetch-or-compute a memoized value.
+---@param key string unique per call signature
+---@param fn function performs the real read, returns the value to cache
+---@return any fn's result (cached or fresh)
+function DX.Scan.get(key, fn)
+    local e = scanCache[key]
+    if e and (os.clock() - e.t) < DX.Scan.TTL then return e.v end
+    local v = fn()
+    scanCache[key] = { t = os.clock(), v = v }
+    return v
+end
+
+---Stable string key for an id/name list + distance + types signature.
+---@param tag string identifies the API call family
+---@param ids number|number[]|string|string[]|nil
+---@param maxdist number|nil
+---@param types number[]|nil
+function DX.Scan.key(tag, ids, maxdist, types)
+    local list = type(ids) == "table" and ids or { ids }
+    local parts = {}
+    for i, v in ipairs(list) do parts[i] = tostring(v) end
+    table.sort(parts)
+    local t = ""
+    if type(types) == "table" then
+        local tp = {}
+        for i, v in ipairs(types) do tp[i] = tostring(v) end
+        table.sort(tp)
+        t = table.concat(tp, ",")
+    end
+    return tag .. "|" .. table.concat(parts, ",") .. "|" .. tostring(maxdist) .. "|" .. t
+end
+
+----------------------------------------------------------------------------------------------------
 --# SECTION: DX.Objects — scenery/object find + interact
 ----------------------------------------------------------------------------------------------------
 DX.Objects = {}
@@ -2654,9 +2707,40 @@ end
 ---@param types number[]|nil AllObject.Type filter (default DX.Objects.TYPES)
 ---@return AllObject[] nearest-first
 function DX.Objects.find(ids, maxdist, types)
-    local ok, arr = pcall(API.GetAllObjArrayInteract, idList(ids), maxdist or 25, types or DX.Objects.TYPES)
-    if not ok then return {} end
-    return stateToTable(arr) or {}
+    types = types or DX.Objects.TYPES
+    local arr = DX.Scan.get(DX.Scan.key("oi", ids, maxdist or 25, types), function()
+        local ok, a = pcall(API.GetAllObjArrayInteract, idList(ids), maxdist or 25, types)
+        if not ok then return {} end
+        return stateToTable(a) or {}
+    end)
+    local out = {}
+    table.move(arr, 1, #arr, 1, out)
+    return out
+end
+
+---Find scenery/objects by name via the interact scan (carries .Action text).
+---@param names string|string[]
+---@param maxdist number|nil
+---@param types number[]|nil
+---@return AllObject[] nearest-first
+function DX.Objects.findStr(names, maxdist, types)
+    types = types or DX.Objects.TYPES
+    local arr = DX.Scan.get(DX.Scan.key("os", names, maxdist or 25, types), function()
+        local ok, a = pcall(API.GetAllObjArrayInteract_str, names, maxdist or 25, types)
+        if not ok then return {} end
+        return stateToTable(a) or {}
+    end)
+    local out = {}
+    table.move(arr, 1, #arr, 1, out)
+    return out
+end
+
+---@param names string|string[]
+---@param maxdist number|nil
+---@param types number[]|nil
+---@return AllObject|nil
+function DX.Objects.firstByName(names, maxdist, types)
+    return DX.Objects.findStr(names, maxdist, types)[1]
 end
 
 ---@param ids number|number[]
@@ -2682,10 +2766,14 @@ end
 ---@param types number[]|nil
 ---@return AllObject|nil
 function DX.Objects.firstNear(ids, tile, maxdist, types)
-    local ok, arr = pcall(API.GetAllObjArray2, idList(ids), maxdist or 25, types or DX.Objects.TYPES, tile)
-    if not ok then return nil end
-    arr = stateToTable(arr)
-    return arr and arr[1] or nil
+    local key = DX.Scan.key("o2", ids, maxdist or 25, types or DX.Objects.TYPES)
+        .. "|" .. math.floor(tile.x) .. "," .. math.floor(tile.y)
+    return DX.Scan.get(key, function()
+        local ok, arr = pcall(API.GetAllObjArray2, idList(ids), maxdist or 25, types or DX.Objects.TYPES, tile)
+        if not ok then return nil end
+        arr = stateToTable(arr)
+        return arr and arr[1] or nil
+    end)
 end
 
 ---Interact with an object by id list.
@@ -2694,6 +2782,7 @@ end
 ---@return boolean
 function DX.Objects.interact(ids, opts)
     opts = opts or {}
+    DX.Scan.flush() -- action dispatched; cached scene may be stale
     local action, route = actPair(opts.op, opts.action or 0x29, opts.route or API.OFF_ACT_GeneralObject_route0)
     local dist = opts.maxdist or 50
     if opts.tile then
@@ -2710,6 +2799,7 @@ end
 ---@return boolean
 function DX.Objects.interactNear(ids, tile, range, opts)
     opts = opts or {}
+    DX.Scan.flush()
     local action, route = actPair(opts.op, opts.action or 0x29, opts.route or API.OFF_ACT_GeneralObject_route0)
     return API.DoAction_Object_r(action, route, idList(ids), opts.maxdist or 50, tile, range or 0, nil, opts.isreachable)
 end
@@ -2721,6 +2811,7 @@ end
 ---@return boolean
 function DX.Objects.direct(obj, op, route)
     if obj == nil then return false end
+    DX.Scan.flush()
     local action, r = actPair(op, op, route or API.OFF_ACT_GeneralObject_route0)
     return API.DoAction_Object_Direct(action, r, obj)
 end
@@ -2735,9 +2826,14 @@ DX.NPC.TYPES = { 1 }
 ---@param maxdist number|nil search radius (default 25)
 ---@return AllObject[] nearest-first
 function DX.NPC.find(ids, maxdist)
-    local ok, arr = pcall(API.GetAllObjArrayInteract, idList(ids), maxdist or 25, DX.NPC.TYPES)
-    if not ok then return {} end
-    return stateToTable(arr) or {}
+    local arr = DX.Scan.get(DX.Scan.key("ni", ids, maxdist or 25, DX.NPC.TYPES), function()
+        local ok, a = pcall(API.GetAllObjArrayInteract, idList(ids), maxdist or 25, DX.NPC.TYPES)
+        if not ok then return {} end
+        return stateToTable(a) or {}
+    end)
+    local out = {}
+    table.move(arr, 1, #arr, 1, out)
+    return out
 end
 
 ---@param ids number|number[]
@@ -2764,12 +2860,23 @@ end
 
 ---@param names string|string[] npc name(s)
 ---@param maxdist number|nil
+---@return AllObject[] nearest-first
+function DX.NPC.findStr(names, maxdist)
+    local arr = DX.Scan.get(DX.Scan.key("ns", names, maxdist or 25, DX.NPC.TYPES), function()
+        local ok, a = pcall(API.GetAllObjArrayInteract_str, names, maxdist or 25, DX.NPC.TYPES)
+        if not ok then return {} end
+        return stateToTable(a) or {}
+    end)
+    local out = {}
+    table.move(arr, 1, #arr, 1, out)
+    return out
+end
+
+---@param names string|string[] npc name(s)
+---@param maxdist number|nil
 ---@return AllObject|nil
 function DX.NPC.firstByName(names, maxdist)
-    local ok, arr = pcall(API.GetAllObjArrayInteract_str, names, maxdist or 25, DX.NPC.TYPES)
-    if not ok then return nil end
-    arr = stateToTable(arr)
-    return arr and arr[1] or nil
+    return DX.NPC.findStr(names, maxdist)[1]
 end
 
 ---Interact with npcs by id list.
@@ -2778,6 +2885,7 @@ end
 ---@return boolean
 function DX.NPC.interact(ids, opts)
     opts = opts or {}
+    DX.Scan.flush()
     local action, route = actPair(opts.op, opts.action or 0x29, opts.route or API.OFF_ACT_InteractNPC_route)
     return API.DoAction_NPC(action, route, idList(ids), opts.maxdist or 50,
         opts.tile, opts.ignore_star, opts.health, opts.isreachable)
@@ -2789,6 +2897,7 @@ end
 ---@return boolean
 function DX.NPC.interactName(names, opts)
     opts = opts or {}
+    DX.Scan.flush()
     local action, route = actPair(opts.op, opts.action or 0x29, opts.route or API.OFF_ACT_InteractNPC_route)
     return API.DoAction_NPC_str(action, route, names, opts.maxdist or 50,
         opts.ignore_star, opts.health, opts.isreachable)
@@ -2820,6 +2929,7 @@ end
 ---@return boolean
 function DX.NPC.interactInArea(ids, bottomLeft, topRight, opts)
     opts = opts or {}
+    DX.Scan.flush()
     local action, route = actPair(opts.op, opts.action or 0x29, opts.route or API.OFF_ACT_InteractNPC_route)
     return API.DoAction_NPC_In_Area(action, route, idList(ids), opts.maxdist or 50,
         bottomLeft, topRight, opts.ignore_star, opts.health, opts.isreachable)
@@ -2832,6 +2942,7 @@ end
 ---@return boolean
 function DX.NPC.direct(obj, op, route)
     if obj == nil then return false end
+    DX.Scan.flush()
     local action, r = actPair(op, op, route or API.OFF_ACT_InteractNPC_route)
     return API.DoAction_NPC__Direct(action, r, obj)
 end
@@ -2848,9 +2959,14 @@ DX.Ground.TYPES = { 3 }
 function DX.Ground.find(ids, maxdist)
     -- GetAllObjArray1, not Interact: ground items carry no Action text and the
     -- interact-filtered call drops them silently.
-    local ok, arr = pcall(API.GetAllObjArray1, idList(ids), maxdist or 25, DX.Ground.TYPES)
-    if not ok then return {} end
-    return stateToTable(arr) or {}
+    local arr = DX.Scan.get(DX.Scan.key("gi", ids, maxdist or 25, DX.Ground.TYPES), function()
+        local ok, a = pcall(API.GetAllObjArray1, idList(ids), maxdist or 25, DX.Ground.TYPES)
+        if not ok then return {} end
+        return stateToTable(a) or {}
+    end)
+    local out = {}
+    table.move(arr, 1, #arr, 1, out)
+    return out
 end
 
 ---@param ids number|number[]
@@ -2874,6 +2990,7 @@ end
 ---@return boolean
 function DX.Ground.take(ids, opts)
     opts = opts or {}
+    DX.Scan.flush()
     local action, route = actPair(opts.op, opts.action or 0x2a, opts.route or API.OFF_ACT_Pickup_route)
     local dist = opts.maxdist or 50
     if opts.tile then
@@ -2888,6 +3005,7 @@ end
 ---@return boolean
 function DX.Ground.takeDirect(obj, op)
     if obj == nil then return false end
+    DX.Scan.flush()
     local action, route = actPair(op or DX.Act.TAKE, 0x2d, API.OFF_ACT_Pickup_route)
     return API.DoAction_G_Items_Direct(action, route, obj)
 end
@@ -3370,6 +3488,353 @@ function DX.Config.loadInto(tag, target)
 end
 
 ----------------------------------------------------------------------------------------------------
+--# SECTION: DX.Events — push-style event handlers over reliable state deltas
+-- Models the official plugin API's event system (VarTransmit, SkillTransmit,
+-- InventoryUpdated) using reads we already trust: xp deltas, inventory diffs,
+-- position changes, varbit polls, and the shared chat event drain. Handlers
+-- fire from DX.Events.pump(), which DX.run calls once per iteration before
+-- stepFn; custom loops should call it themselves.
+----------------------------------------------------------------------------------------------------
+DX.Events = {}
+
+local evHandlers = {}   -- name -> { [id]=fn }
+local evNextId = 0
+local evSnapshot = nil  -- taken on first pump; no events fire on the first pass
+local evWatch = { skills = {}, vars = {} } -- subscribed sources
+
+---Subscribe to an event. Returns a handler id for DX.Events.off.
+---@param name string "xp" {skill,delta,total} | "item" {id,name,delta,amount}
+---  | "pos" {x,y,z,moved} | "var" {id,prev,state} | "chat" {text}
+---@param fn function(eventTable)
+---@return number handler id
+function DX.Events.on(name, fn)
+    evNextId = evNextId + 1
+    evHandlers[name] = evHandlers[name] or {}
+    evHandlers[name][evNextId] = fn
+    return evNextId
+end
+
+---@param id number handler id from DX.Events.on
+function DX.Events.off(id)
+    for _, h in pairs(evHandlers) do h[id] = nil end
+end
+
+local function evFire(name, e)
+    local h = evHandlers[name]
+    if not h then return end
+    for _, fn in pairs(h) do
+        local ok, err = pcall(fn, e)
+        if not ok then API.logError("[DX.Events:" .. name .. "] " .. tostring(err)) end
+    end
+end
+
+---Watch a skill's xp (needed for "xp" events; pass skill name strings).
+---@param skill string e.g. "ATTACK"
+function DX.Events.watchSkill(skill)
+    evWatch.skills[skill] = true
+end
+
+---Watch a varbit/varp (needed for "var" events).
+---@param id number varbit id; optionally pass inOrder index args like DX.Vars
+---@param ... any extra VB_FindPSett args
+function DX.Events.watchVar(id, ...)
+    local argParts = {}
+    local args = { ... }
+    for i, v in ipairs(args) do argParts[i] = tostring(v) end
+    evWatch.vars[tostring(id) .. "|" .. table.concat(argParts, ",")] = { id = id, args = args }
+end
+
+---Take the current snapshot and fire handlers for every delta found.
+---First call only establishes the baseline (fires nothing).
+function DX.Events.pump()
+    local snap = {}
+
+    local hasSkill = next(evWatch.skills) ~= nil or (evHandlers.xp ~= nil)
+    if hasSkill then
+        snap.xp = {}
+        for sk in pairs(evWatch.skills) do
+            local ok, v = pcall(API.GetSkillXP, sk)
+            if ok and type(v) == "number" then snap.xp[sk] = v end
+        end
+    end
+
+    if evHandlers.item then
+        snap.inv = stateInvMap()
+        if snap.inv then
+            snap.invNames = {}
+            local ok, items = pcall(function() return Inventory:GetItems() end)
+            if ok and items then
+                for _, it in pairs(stateToTable(items) or {}) do
+                    local id = it.id or it.item_id
+                    if id and id > 0 and snap.invNames[id] == nil then
+                        snap.invNames[id] = it.name or it.item_name
+                    end
+                end
+            end
+        end
+    end
+
+    if evHandlers.pos then
+        local ok, c = pcall(API.PlayerCoordfloat)
+        if ok and c then snap.pos = { x = c.x, y = c.y, z = c.z } end
+    end
+
+    if next(evWatch.vars) ~= nil then
+        snap.vars = {}
+        for key, w in pairs(evWatch.vars) do
+            snap.vars[key] = DX.Vars.state(w.id, table.unpack(w.args))
+        end
+    end
+
+    if evHandlers.chat then
+        local ok, msgs = pcall(API.GatherEvents_chat_check)
+        if ok and msgs then snap.chat = stateToTable(msgs) or {} end
+    end
+
+    local prev = evSnapshot
+    evSnapshot = snap
+    if prev == nil then return end
+
+    if snap.xp and prev.xp then
+        for sk, v in pairs(snap.xp) do
+            local p = prev.xp[sk]
+            if p and v > p then evFire("xp", { skill = sk, delta = v - p, total = v }) end
+        end
+    end
+
+    if snap.inv and prev.inv then
+        for id, qty in pairs(snap.inv) do
+            local p = prev.inv[id] or 0
+            if qty ~= p then
+                evFire("item", { id = id, name = snap.invNames and snap.invNames[id] or nil,
+                    delta = qty - p, amount = qty })
+            end
+        end
+        for id, p in pairs(prev.inv) do
+            if snap.inv[id] == nil then
+                evFire("item", { id = id, name = nil, delta = -p, amount = 0 })
+            end
+        end
+    end
+
+    if snap.pos and prev.pos then
+        if snap.pos.x ~= prev.pos.x or snap.pos.y ~= prev.pos.y or snap.pos.z ~= prev.pos.z then
+            evFire("pos", { x = snap.pos.x, y = snap.pos.y, z = snap.pos.z, moved = true })
+        end
+    end
+
+    if snap.vars and prev.vars then
+        for key, v in pairs(snap.vars) do
+            local p = prev.vars[key]
+            if v ~= nil and p ~= nil and v ~= p then
+                evFire("var", { id = evWatch.vars[key].id, prev = p, state = v })
+            end
+        end
+    end
+
+    if snap.chat then
+        for _, m in ipairs(snap.chat) do
+            local text = type(m) == "table" and (m.text or m.message or m.chat) or tostring(m)
+            evFire("chat", { text = text, raw = m })
+        end
+    end
+end
+
+----------------------------------------------------------------------------------------------------
+--# SECTION: DX.Maze — room-grid router with learned edges
+-- Generic version of the FlashPowderFactory maze logic: a grid of rooms where
+-- most borders are walls. Callers feed confirmed crossings via :markSeen (from
+-- live object scans) and the router prefers them (cost 1) over unmapped edges
+-- (cost 4); :blockEdge marks a directed edge failed for N seconds. Works for
+-- any grid-shaped instanced maze, not just FPF.
+----------------------------------------------------------------------------------------------------
+DX.Maze = {}
+local Maze = {}
+Maze.__index = Maze
+
+local MAZE_DIRS = { { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 } }
+local function mazeKey(x, y) return x .. "," .. y end
+local function mazeEdge(a, b) return a[1] .. "," .. a[2] .. ">" .. b[1] .. "," .. b[2] end
+
+---@param opts table { cols, rows, tileW, tileH, origin=FFPOINT|{x,y} }
+---  tileW/tileH: room size in tiles (default 10x10, FPF geometry);
+---  origin: world tile of room (0,0)'s west-south corner. If your grid is
+---  centre-anchored (xc = centre of room 0,0), pass origin={x=xc-tileW/2,...}.
+---@return table maze
+function DX.Maze.new(opts)
+    opts = opts or {}
+    return setmetatable({
+        cols = opts.cols or 5,
+        rows = opts.rows or 5,
+        tileW = opts.tileW or 10,
+        tileH = opts.tileH or 10,
+        origin = opts.origin,      -- {x,y} world tile of room (0,0)'s west-south corner, or nil
+        seen = {},                 -- directed edge key -> true (crossing confirmed by scan)
+        blocked = {},              -- directed edge key -> os.time() expiry
+        roomMarks = {},            -- "x,y" -> os.time() expiry
+    }, Maze)
+end
+
+---@return number|nil,number|nil grid coords of the room containing tile t, or nil
+function Maze:roomAt(t)
+    if not self.origin or not t then return nil, nil end
+    local gx = math.floor((t.x - self.origin.x) / self.tileW)
+    local gy = math.floor((t.y - self.origin.y) / self.tileH)
+    if gx < 0 or gx >= self.cols or gy < 0 or gy >= self.rows then return nil, nil end
+    return gx, gy
+end
+
+---@return FFPOINT-like {x,y} centre tile of room gx,gy
+function Maze:centre(gx, gy)
+    return { x = self.origin.x + gx * self.tileW + self.tileW / 2,
+             y = self.origin.y + gy * self.tileH + self.tileH / 2 }
+end
+
+---Record a confirmed crossing on directed edge a->b. For a wall obstacle that
+---works both ways call for each direction (or pass dirless=true via bothWays).
+---@param a number[] {gx,gy}
+---@param b number[] {gx,gy}
+---@param bothWays boolean|nil mark b->a too
+function Maze:markSeen(a, b, bothWays)
+    self.seen[mazeEdge(a, b)] = true
+    if bothWays then self.seen[mazeEdge(b, a)] = true end
+end
+
+---@return boolean true if a->b has a confirmed crossing object
+function Maze:edgeSeen(a, b)
+    return self.seen[mazeEdge(a, b)] == true
+end
+
+---Mark directed edge a->b as failed until now+secs (default 60).
+---@param a number[] {gx,gy}
+---@param b number[] {gx,gy}
+function Maze:blockEdge(a, b, secs)
+    self.blocked[mazeEdge(a, b)] = os.time() + (secs or 60)
+end
+
+---@return boolean true while edge a->b is marked failed
+function Maze:edgeBlocked(a, b)
+    return (self.blocked[mazeEdge(a, b)] or 0) > os.time()
+end
+
+---Mark a whole room unreachable for secs (default 120) — e.g. its nav keeps failing.
+function Maze:blockRoom(gx, gy, secs)
+    self.roomMarks[mazeKey(gx, gy)] = os.time() + (secs or 120)
+end
+
+function Maze:roomBlocked(gx, gy)
+    return (self.roomMarks[mazeKey(gx, gy)] or 0) > os.time()
+end
+
+---Clear all room-failed marks (self-heal when every target is blocked).
+function Maze:clearRooms()
+    self.roomMarks = {}
+end
+
+---Clear all edge blocks (self-heal when no path exists at all).
+function Maze:clearBlocked()
+    self.blocked = {}
+end
+
+---Replace the seen-edge map wholesale (call after each border-object scan).
+---@param directedSet table set of "a>b" keys, or build via markSeen calls
+function Maze:setSeen(directedSet)
+    self.seen = directedSet or {}
+end
+
+local function mazeEdgeCost(self, a, b)
+    if self:edgeBlocked(a, b) then return nil end
+    return self:edgeSeen(a, b) and 1 or 4
+end
+
+---Dijkstra distances (weighted) from room sx,sy to all reachable rooms.
+---@return table "x,y" -> cost
+function Maze:dists(sx, sy)
+    local dist, done = { [mazeKey(sx, sy)] = 0 }, {}
+    while true do
+        local best, bk = math.huge, nil
+        for k, d in pairs(dist) do
+            if not done[k] and d < best then best, bk = d, k end
+        end
+        if not bk then return dist end
+        done[bk] = true
+        local cx, cy = bk:match("(-?%d+),(-?%d+)")
+        cx, cy = tonumber(cx), tonumber(cy)
+        for _, d in ipairs(MAZE_DIRS) do
+            local nx, ny = cx + d[1], cy + d[2]
+            if nx >= 0 and nx < self.cols and ny >= 0 and ny < self.rows then
+                local w = mazeEdgeCost(self, { cx, cy }, { nx, ny })
+                if w then
+                    local nd = best + w
+                    local nk = mazeKey(nx, ny)
+                    if dist[nk] == nil or nd < dist[nk] then dist[nk] = nd end
+                end
+            end
+        end
+    end
+end
+
+---Weighted path through rooms (list of {gx,gy} incl. start), or nil.
+---@return number[][]|nil
+function Maze:path(sx, sy, tx, ty)
+    local dist, done, prev = { [mazeKey(sx, sy)] = 0 }, {}, {}
+    local target = mazeKey(tx, ty)
+    while true do
+        local best, bk = math.huge, nil
+        for k, d in pairs(dist) do
+            if not done[k] and d < best then best, bk = d, k end
+        end
+        if not bk then return nil end
+        done[bk] = true
+        if bk == target then
+            local path, cur = {}, bk
+            while cur do
+                local gx, gy = cur:match("(-?%d+),(-?%d+)")
+                table.insert(path, 1, { tonumber(gx), tonumber(gy) })
+                cur = prev[cur]
+            end
+            return path
+        end
+        local cx, cy = bk:match("(-?%d+),(-?%d+)")
+        cx, cy = tonumber(cx), tonumber(cy)
+        for _, d in ipairs(MAZE_DIRS) do
+            local nx, ny = cx + d[1], cy + d[2]
+            if nx >= 0 and nx < self.cols and ny >= 0 and ny < self.rows then
+                local w = mazeEdgeCost(self, { cx, cy }, { nx, ny })
+                if w then
+                    local nd = best + w
+                    local nk = mazeKey(nx, ny)
+                    if dist[nk] == nil or nd < dist[nk] then
+                        dist[nk] = nd
+                        prev[nk] = bk
+                    end
+                end
+            end
+        end
+    end
+end
+
+---table.sort comparator: targets closer by *maze distance* rank first,
+---manhattan room distance from the source room as tiebreak.
+---@param sx number source room gx (usually the player's room)
+---@param sy number source room gy
+---@param roomOf function(item) -> gx,gy (extract target room coords from item)
+---@return function(a,b) comparator
+function Maze:rankCmp(sx, sy, roomOf)
+    local distMap = self:dists(sx, sy)
+    return function(a, b)
+        local ax, ay = roomOf(a)
+        local bx, by = roomOf(b)
+        local da = ax and (distMap[mazeKey(ax, ay)] or math.huge) or math.huge
+        local db = bx and (distMap[mazeKey(bx, by)] or math.huge) or math.huge
+        if da ~= db then return da < db end
+        if ax == nil then return false end
+        if bx == nil then return true end
+        return (math.abs(ax - sx) + math.abs(ay - sy)) < (math.abs(bx - sx) + math.abs(by - sy))
+    end
+end
+
+----------------------------------------------------------------------------------------------------
 --# SECTION: DX.run — standard main-loop runner
 -- Wraps the while-Read_LoopyLoop boilerplate: state checks, random events, error guard,
 -- periodic console dump, on-exit hook. Replaces per-script main() scaffolding.
@@ -3386,6 +3851,8 @@ function DX.run(stepFn, opts)
     local backoff = opts.onErrorSleepMs or 1000
     local lastSave = os.time()
     while API.Read_LoopyLoop() do
+        DX.Scan.flush()
+        pcall(DX.Events.pump)
         if opts.stateChecks ~= false and not DX.Game.stateChecks() then
             break
         end

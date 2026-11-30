@@ -1,6 +1,6 @@
 # devexitylib
 
-Unified RuneScape 3 helper library for MemoryError bot scripts — everything lives under the `DX` namespace. Version 1.3.1.
+Unified RuneScape 3 helper library for MemoryError bot scripts — everything lives under the `DX` namespace. Version 1.4.0.
 
 Requires the bot-provided `api` module (`require("api")`) and client globals (`FFPOINT`, `Interact`, `Inventory`, ...). No API calls are made at load time, so it is safe to `require` at the top of any script.
 
@@ -76,14 +76,17 @@ end, { consoleFile = "miner_console.txt" })
 | `DX.Lodestone` | `teleport(lode)`, `isAt(lode)` + prebuilt lodestones (`FALADOR`, `LUMBRIDGE`, `WENDLEWICK`, `UM`, ...) |
 | `DX.Act` | Verified menu-option `{action, route}` pairs: `OBJ_OP1..OBJ_EX`, `NPC_TALK/NPC_OP2/NPC_OP3/NPC_A7/NPC_ATTACK`, `TAKE`, `TAKE_IDX`, `BOX_TRAP` |
 | `DX.Vars` | `get`, `state`, `stateInOrder`, `isSet`, `isSetInOrder` + `DX.Vars.ID` named varbits |
-| `DX.Objects` | `find`, `first`, `present`, `firstNear`, `interact`, `interactNear`, `direct` |
-| `DX.NPC` | `find`, `first`, `present`, `count`, `firstByName`, `interact`, `interactName`, `talk`, `attack`, `interactInArea`, `direct` |
+| `DX.Objects` | `find`, `findStr`, `first`, `firstByName`, `present`, `firstNear`, `interact`, `interactNear`, `direct` |
+| `DX.NPC` | `find`, `findStr`, `first`, `present`, `count`, `firstByName`, `interact`, `interactName`, `talk`, `attack`, `interactInArea`, `direct` |
 | `DX.Ground` | `find`, `first`, `present`, `take`, `takeDirect`, `loot` |
 | `DX.Walk` | `to`, `click`, `navigate`, `canReach`, `toLocation`, `distTo`, `isMoving`, `waitArrived`, `waitSettled`, `toAndWait` |
 | `DX.Dialog` | `isOpen`, `continue`, `space`, `key`, `option`, `optionIndex`, `waitOpen`, `waitAndContinue`, `waitAndKey`, `said`, `readNpc`, `readPlayer` |
 | `DX.Session` | `DX.Session.new(skills)` → `elapsed`, `fmtElapsed`, `xpGained`, `xpTotal`, `xpHr`, `etaLevel`, `counter`, `bump`, `count`, `rate` |
 | `DX.GUI` | House purple theme + widgets: `colors`, `buttons` (presets), `sectionHeader`, `bigButton`, `statRow`, `progressBar`, `checkbox`, `sliderInt`, `tooltip` |
 | `DX.Config` | Per-character JSON settings: `path`, `save`, `load`, `loadInto` |
+| `DX.Scan` | Per-tick memoized entity scan cache: `flush`, `get(key,fn)`, `key(tag,ids,dist,types)`, `TTL`. All `DX.*.find` calls memoize automatically; flushed each `DX.run` iteration and after every `DX.*` interact. |
+| `DX.Events` | Push-style events over reliable deltas: `on(name,fn)`, `off(id)`, `pump()`, `watchSkill(skill)`, `watchVar(id,...)`. Events: `xp` {skill,delta,total}, `item` {id,name,delta,amount}, `pos` {x,y,z}, `var` {id,prev,state}, `chat` {text}. Pumped by `DX.run`. |
+| `DX.Maze` | Room-grid router with learned edges (extracted from FlashPowderFactory): `new{cols,rows,tileW,tileH,origin}`, `roomAt`, `centre`, `markSeen`, `edgeSeen`, `blockEdge`/`edgeBlocked`, `blockRoom`/`roomBlocked`/`clearRooms`/`clearBlocked`, `setSeen`, `dists`, `path`, `rankCmp` |
 | `DX.PlayerManager` | One-instance survival/buff manager (see section below) |
 | `DX.Bank` | Bank Toolbox (see section below) |
 | `DX.Herblore` | Potion recipe DB + `GetCraftingPlan(targetId)` |

@@ -22,6 +22,9 @@ Plugins/
 # Client scaffolding placeholder
 Lua_Scripts/Place scripts here.txt
 
+# Monitor service (local-only, holds webhook secrets + runtime db)
+monitor/
+
 # Local agent config
 .devin/
 
