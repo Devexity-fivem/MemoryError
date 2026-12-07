@@ -56,6 +56,17 @@ if API.ChatGetMessages == nil then
         return {}
     end
 end
+do
+    -- VB_FindPSettinOrder reads the player-var table only; vars that live in
+    -- the client-var table (e.g. 2874 interface-state) come back found=false.
+    -- Fall back through api.lua's VB_FindPSett which tries VP then VC.
+    local rawVBInOrder = API.VB_FindPSettinOrder
+    API.VB_FindPSettinOrder = function(id)
+        local vb = rawVBInOrder(id)
+        if vb and vb.found then return vb end
+        return API.VB_FindPSett(id)
+    end
+end
 
 local DX = {}
 
@@ -7288,7 +7299,9 @@ end
 -- Check if Deposit box interface is open.
 ---@return boolean
 function BANK:DepositBoxIsOpen()
-    if API.VB_FindPSettinOrder(2874, 0).state == 69 then
+    -- 2874 lives in the client-var table (VC); VB_FindPSettinOrder reads the
+    -- player table and never sees it. VB_FindPSett falls back VP -> VC.
+    if API.VB_FindPSett(2874).state == 69 then
         print("[BANK] Deposit box interface open.")
         return true
     else
