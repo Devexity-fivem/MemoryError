@@ -69,7 +69,9 @@ MemoryError exposes a JSON-RPC MCP server — use it to verify API assumptions a
 ## Remote monitor (`monitor/`, untracked)
 
 - `monitor/monitor.py` polls BotMCP (read-only) -> Discord alerts, SQLite history, dashboard at `http://127.0.0.1:5057` exposed through a Cloudflare quick tunnel. Run with `monitor/.venv/Scripts/python.exe -u monitor.py`.
-- `cloudflared` runs detached and is recorded in `monitor/tunnel.json`; a restarted monitor reuses the running tunnel, so the public URL survives monitor restarts (not reboots).
+- `cloudflared` runs detached and is recorded in `monitor/tunnel.json`; a restarted monitor reuses the running tunnel, so the public URL survives monitor restarts (not reboots). A ~5min watchdog in the poll loop respawns a dead cloudflared — the new URL is pushed via the "Dashboard live" Discord alert.
 - Quick tunnels buffer streaming responses (verified for SSE: quic + http2, with/without charset, chunked or close-delimited, 8 KB padding). The dashboard uses SSE only on localhost and polls `/api/status` every 3s remotely.
 - The same Flask app serves an MCP endpoint at `/mcp` (Streamable HTTP, JSON responses only, no sessions). Requests need `Authorization: Bearer <mcp_token>` (token is generated into `monitor/config.json`). Registered for Devin as `bot-monitor` in `.devin/mcp_config.local.json` (local URL). `game_invoke` forwards only the read-only allowlist.
+- Script runs are tracked as **sessions** in the `sessions` SQLite table (start/stop/switch/logout/restart, per-session XP/production/GP rates). Served at `GET /api/sessions` and via the `monitor_sessions` MCP tool. Remote dashboards should poll `/api/status?feeds=0` (drops console+chat, ~1.5 KB vs ~10 KB); feeds are only needed for the Feeds view.
+- `/api/control` (token-gated) supports `start`/`stop`/`shot`/`test_alert` — test_alert sends a Discord test message and 400s when `webhook_url` is unset. `monitor/sw.js` is a service worker for offline shell caching; never cache `/api/*`, `/live.jpg` or `/shots/*`.
 - Smoke test (official MCP SDK client, local and/or tunnel URL): `dx_test/mcp_src/.venv/Scripts/python.exe dx_test/test_monitor_mcp.py [mcp_url ...]`.

@@ -65,6 +65,18 @@ v2.1.0 - 18-07-2026
 
 local API = require("api")
 
+-- Compat: renamed to ScanForInterfaceTest2Get2 (flat quad, no chain walk).
+-- Path chains here end in a fully-addressed leaf quad.
+if API.ScanForInterfaceTest2Get == nil then
+    API.ScanForInterfaceTest2Get = function(target_under, lv_IDs)
+        if type(lv_IDs) ~= "table" then
+            return nil
+        end
+        local leaf = (type(lv_IDs[1]) == "number") and lv_IDs or lv_IDs[#lv_IDs]
+        return API.ScanForInterfaceTest2Get2(target_under, leaf)
+    end
+end
+
 -- Configuration
 local Config = {
     StartingInterface = { { 942,3,-1,0 } },

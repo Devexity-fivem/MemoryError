@@ -2,7 +2,7 @@
 #Script Name:   <devexitylib.lua>
 # Description:  <Unified RS3 helper library: utilities, waits, state, interfaces, entities, walking, dialog, sessions, GUI, prayers, necromancy, lodestones, bank, herblore, vendored Spectre libs and data tables>
 # Autor:        <Devexity>
-# Version:      <1.4.0>
+# Version:      <1.4.1>
 # Datum:        <2026.11.23>
 
 CREDITS — code in this file from other authors (see each SECTION header):
@@ -23,9 +23,43 @@ section header so fixes stay easy to re-apply on upstream updates.
 --]]
 
 local API = require("api")
+
+-- Client API compat shims (api.lua regenerated 2026-12-02 renamed these).
+-- Kept here so vendored sections stay untouched.
+if API.ScanForInterfaceTest2Get == nil then
+    -- Renamed to ScanForInterfaceTest2Get2 (flat quad, no chain walk).
+    -- Vendored paths are chains whose leaf quad fully addresses the target.
+    API.ScanForInterfaceTest2Get = function(target_under, lv_IDs)
+        if type(lv_IDs) ~= "table" then
+            return nil
+        end
+        local leaf = (type(lv_IDs[1]) == "number") and lv_IDs or lv_IDs[#lv_IDs]
+        return API.ScanForInterfaceTest2Get2(target_under, leaf)
+    end
+end
+if API.DoAction_WalkerW == nil then
+    -- Renamed to DoAction_Walker (takes FFPOINT; vendored callers pass WPOINT).
+    API.DoAction_WalkerW = function(wpoint)
+        return API.DoAction_Walker(FFPOINT.new(wpoint.x, wpoint.y, wpoint.z))
+    end
+end
+if API.CheckInvStuff0 == nil then
+    -- No direct replacement; Inventory:Contains is the maintained check.
+    API.CheckInvStuff0 = function(item_id)
+        return Inventory:Contains(item_id) == true
+    end
+end
+if API.ChatGetMessages == nil then
+    -- No replacement exists; GatherEvents_chat_check is destructive/shared.
+    -- Degrade CheckNPCMessagesRecent to "no match" instead of crashing.
+    API.ChatGetMessages = function()
+        return {}
+    end
+end
+
 local DX = {}
 
-DX.VERSION = "1.3.1"
+DX.VERSION = "1.4.1"
 DX.API = API
 
 math.randomseed(os.time())
@@ -1625,7 +1659,22 @@ function DX.Interface.openLootWindow()
     end
 end
 
-function DX.Interface.lootAll()
+---Loot-everything entry point. Prefers the client's unified area-loot call
+---(DoAction_Loot_p: loot window first, then reachable ground items - added
+---in the Dec-2026 client update for the new area loot behaviour). Falls back
+---to the classic LootWindow_GetData + LootAll_Button path when the native
+---is unavailable or performs no action.
+---@param opts table|nil { ids={}, names={}, maxdist=20, tile=player, radius=20, options=LootOptions }
+---@return boolean|nil true when the new path performed a loot action
+function DX.Interface.lootAll(opts)
+    opts = opts or {}
+    if API.DoAction_Loot_p then
+        local tile = opts.tile or API.PlayerCoordfloat()
+        if API.DoAction_Loot_p(opts.ids or {}, opts.names or {}, opts.maxdist or 20,
+            tile, opts.radius or 20, opts.options) then
+            return true
+        end
+    end
     DX.Interface.openLootWindow()
     if not API.LootWindowOpen_2() then return end
     local data = stateToTable(API.LootWindow_GetData())
@@ -3010,9 +3059,13 @@ function DX.Ground.takeDirect(obj, op)
     return API.DoAction_G_Items_Direct(action, route, obj)
 end
 
----Area loot: loot window plus reachable ground items.
----Wanted = item id in ids, OR name contains one of names, OR action contains one of actions.
----@param opts table { ids={}, names={}, actions={}, maxdist=20, tile=player, radius=20, options=LootOptions }
+---Area loot: loot window plus reachable ground items (Dec-2026 client API).
+---Wanted = item id in ids, OR name contains one of names (substring match).
+---opts.options takes a LootOptions table: allowCoins, coinMinAmount, reserve
+---(free slots to keep), useLootAll, lootAllWhenFull, maxItemsToLoot,
+---allowStackablesAlreadyHeld, useKeybindToOpen + keybindVK (loot-window key),
+---lootAmmoSlot, sleepOffset, debug.
+---@param opts table { ids={}, names={}, maxdist=20, tile=player, radius=20, options=LootOptions }
 ---@return boolean true when at least one item was taken
 function DX.Ground.loot(opts)
     opts = opts or {}

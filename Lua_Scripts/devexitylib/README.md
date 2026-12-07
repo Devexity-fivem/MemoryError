@@ -1,6 +1,6 @@
 # devexitylib
 
-Unified RuneScape 3 helper library for MemoryError bot scripts — everything lives under the `DX` namespace. Version 1.4.0.
+Unified RuneScape 3 helper library for MemoryError bot scripts — everything lives under the `DX` namespace. Version 1.4.1.
 
 Requires the bot-provided `api` module (`require("api")`) and client globals (`FFPOINT`, `Interact`, `Inventory`, ...). No API calls are made at load time, so it is safe to `require` at the top of any script.
 
@@ -316,7 +316,15 @@ Standalone developer utilities vendored under `tools/` — not part of the `DX` 
 
 ## Version
 
-`DX.VERSION` — currently `1.3.1`.
+`DX.VERSION` — currently `1.4.1`.
+
+### 1.4.1 — client API compat + area-loot path
+
+- **Compat shims for the regenerated api.lua (2026-12-02)**: `ScanForInterfaceTest2Get` → resolves the chain's leaf quad via `ScanForInterfaceTest2Get2`; `DoAction_WalkerW` → `DoAction_Walker` with WPOINT→FFPOINT conversion; `CheckInvStuff0` → `Inventory:Contains`; `ChatGetMessages` → safe `{}` stub (no destructive chat drain). Vendored sections untouched.
+- **`DX.Interface.lootAll(opts)`** prefers the new unified `DoAction_Loot_p` (loot window + reachable ground items, `LootOptions` support) and falls back to the legacy `LootWindow_GetData` + `LootAll_Button` path.
+- `DX.Ground.loot`/`lootAll` docstrings updated to the real `LootOptions` fields (incl. `allowStackablesAlreadyHeld`, `sleepOffset`).
+- `interface_exporter.lua` carries the same interface-scan shim (standalone tool, requires only `api`).
+- `DX.VERSION` now matches the header (was stuck at 1.3.1 through 1.4.0).
 
 ### 1.3.1 — forward-reference fix
 

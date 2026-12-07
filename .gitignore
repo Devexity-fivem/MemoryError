@@ -22,6 +22,9 @@ Plugins/
 # Client scaffolding placeholder
 Lua_Scripts/Place scripts here.txt
 
+# Per-script config files (Construction_AIO.cfg can contain a bank PIN)
+Lua_Scripts/configs/
+
 # Monitor service (local-only, holds webhook secrets + runtime db)
 monitor/
 
