@@ -2,7 +2,7 @@
 #Script Name:   <devexitylib.lua>
 # Description:  <Unified RS3 helper library: utilities, waits, state, interfaces, entities, walking, dialog, sessions, GUI, prayers, necromancy, lodestones, bank, herblore, vendored Spectre libs and data tables>
 # Autor:        <Devexity>
-# Version:      <1.4.1>
+# Version:      <1.4.2>
 # Datum:        <2026.11.23>
 
 CREDITS — code in this file from other authors (see each SECTION header):
@@ -24,12 +24,43 @@ section header so fixes stay easy to re-apply on upstream updates.
 
 local API = require("api")
 
+-- Wall-clock seconds. os.clock() is CPU time on this client and can run far
+-- slower than real time in sleeping wait loops; API.SystemTime() is wall ms.
+local function nowWall()
+    if type(API.SystemTime) == "function" then
+        local ok, ms = pcall(API.SystemTime)
+        if ok and type(ms) == "number" then
+            return ms / 1000
+        end
+    end
+    return os.clock()
+end
+
+-- Yielding wall-clock sleep. Keeps short waits responsive to script stop without
+-- busy-spinning the Lua VM at 100% CPU.
+local function sleepWall(seconds)
+    seconds = tonumber(seconds) or 0
+    if seconds <= 0 then return true end
+    local deadline = nowWall() + seconds
+    while true do
+        local remaining = deadline - nowWall()
+        if remaining <= 0 then return true end
+        local ok, running = pcall(API.Read_LoopyLoop)
+        if ok and running == false then return false end
+        local ms = math.min(100, math.max(1, math.ceil(remaining * 1000)))
+        pcall(API.RandomSleep2, ms, 0, 0)
+    end
+end
+
 -- Client API compat shims (api.lua regenerated 2026-12-02 renamed these).
 -- Kept here so vendored sections stay untouched.
-if API.ScanForInterfaceTest2Get == nil then
+if API.ScanForInterfaceTest2Get == nil and type(API.ScanForInterfaceTest2Get2) == "function" then
     -- Renamed to ScanForInterfaceTest2Get2 (flat quad, no chain walk).
     -- Vendored paths are chains whose leaf quad fully addresses the target.
     API.ScanForInterfaceTest2Get = function(target_under, lv_IDs)
+        if type(lv_IDs) == "userdata" then
+            return API.ScanForInterfaceTest2Get2(target_under, lv_IDs)
+        end
         if type(lv_IDs) ~= "table" then
             return nil
         end
@@ -37,10 +68,10 @@ if API.ScanForInterfaceTest2Get == nil then
         return API.ScanForInterfaceTest2Get2(target_under, leaf)
     end
 end
-if API.DoAction_WalkerW == nil then
+if API.DoAction_WalkerW == nil and type(API.DoAction_Walker) == "function" then
     -- Renamed to DoAction_Walker (takes FFPOINT; vendored callers pass WPOINT).
-    API.DoAction_WalkerW = function(wpoint)
-        return API.DoAction_Walker(FFPOINT.new(wpoint.x, wpoint.y, wpoint.z))
+    API.DoAction_WalkerW = function(wpoint, ...)
+        return API.DoAction_Walker(FFPOINT.new(wpoint.x, wpoint.y, wpoint.z), ...)
     end
 end
 if API.CheckInvStuff0 == nil then
@@ -59,18 +90,26 @@ end
 do
     -- VB_FindPSettinOrder reads the player-var table only; vars that live in
     -- the client-var table (e.g. 2874 interface-state) come back found=false.
-    -- Fall back through api.lua's VB_FindPSett which tries VP then VC.
-    local rawVBInOrder = API.VB_FindPSettinOrder
-    API.VB_FindPSettinOrder = function(id)
-        local vb = rawVBInOrder(id)
-        if vb and vb.found then return vb end
-        return API.VB_FindPSett(id)
+    -- Fall back through api.lua's VB_FindPSett which tries VP then VC. The
+    -- wrapper is idempotent: re-requiring this file after package.loaded is
+    -- reset must not wrap itself recursively.
+    if not API.__DX_VB_INORDER_WRAPPED and type(API.VB_FindPSettinOrder) == "function" then
+        local rawVBInOrder = API.VB_FindPSettinOrder
+        API.VB_FindPSettinOrder = function(id, ...)
+            local vb = rawVBInOrder(id, ...)
+            if vb and vb.found then return vb end
+            if type(API.VB_FindPSett) == "function" then
+                return API.VB_FindPSett(id)
+            end
+            return vb
+        end
+        API.__DX_VB_INORDER_WRAPPED = true
     end
 end
 
 local DX = {}
 
-DX.VERSION = "1.4.1"
+DX.VERSION = "1.4.2"
 DX.API = API
 
 math.randomseed(os.time())
@@ -1104,6 +1143,12 @@ DX.Data.Debuffs = {
 
 DX.Util = {}
 
+---Wall-clock seconds (API.SystemTime-backed, os.clock fallback).
+---@return number
+function DX.Util.now()
+    return nowWall()
+end
+
 ---@param s string|nil
 ---@return boolean
 function DX.Util.isEmpty(s)
@@ -1183,15 +1228,39 @@ function DX.Util.userdataToTable(ud)
     if type(ud) ~= "userdata" then return {} end
     local ok, n = pcall(function() return #ud end)
     if not ok or type(n) ~= "number" or n <= 0 then return {} end
-    local vector = {}
-    for i = 1, n do
-        local okv, v = pcall(function() return ud[i] end)
-        if okv and v ~= nil then vector[#vector + 1] = v end
+
+    local function readIndex(idx)
+        local okv, v = pcall(function() return ud[idx] end)
+        if okv then return v end
+        return nil
     end
-    if #vector == 0 then
+
+    -- sol::vector bindings are inconsistent across client builds: some expose
+    -- indices 1..n, others 0..n-1. Infer the base from the endpoints first;
+    -- probing 1..n and only then falling back loses element 0 on 0-based vectors.
+    local at0, at1, atN = readIndex(0), readIndex(1), readIndex(n)
+    local first, last
+    if at0 ~= nil and atN == nil then
+        first, last = 0, n - 1
+    elseif at0 == nil and atN ~= nil then
+        first, last = 1, n
+    elseif at0 ~= nil and at1 == nil then
+        first, last = 0, n - 1
+    else
+        first, last = 1, n
+    end
+
+    local vector = {}
+    for i = first, last do
+        local v = readIndex(i)
+        if v ~= nil then vector[#vector + 1] = v end
+    end
+    if #vector == 0 and first ~= 0 then
+        -- Last-resort compatibility path for bindings where endpoint probing
+        -- itself throws or returns nil despite valid zero-based contents.
         for i = 0, n - 1 do
-            local okv, v = pcall(function() return ud[i] end)
-            if okv and v ~= nil then vector[#vector + 1] = v end
+            local v = readIndex(i)
+            if v ~= nil then vector[#vector + 1] = v end
         end
     end
     return vector
@@ -1200,11 +1269,7 @@ end
 ---@param ud userdata
 ---@return string
 function DX.Util.userdataToString(ud)
-    local vector = {}
-    for i = 1, #ud do
-        vector[i] = ud[i]
-    end
-    return table.concat(vector, "")
+    return table.concat(DX.Util.userdataToTable(ud), "")
 end
 
 ---@param tbl table
@@ -1249,10 +1314,19 @@ end
 local stateToTable -- fwd decl: DX.Game.handleRandomEvents uses it; defined in DX.State section
 
 DX.Game = {}
+DX.Game.randomEventScanInterval = 1.0 -- seconds between full random-event scans
 
 local stateFailCount = 0
 local lastAfkTime = os.time()
 local afkThreshold = nil
+local lastRandomEventScan = -math.huge
+
+local function randomAfkThreshold(maxIdleMinutes)
+    local seconds = math.max(1, tonumber(maxIdleMinutes) or 5) * 60
+    local low = math.floor(seconds * 0.6)
+    local high = math.max(low, math.floor(seconds * 0.9))
+    return math.random(low, high)
+end
 
 ---@return boolean
 function DX.Game.isLoggedIn()
@@ -1290,13 +1364,13 @@ end
 function DX.Game.antiIdle(maxIdleMinutes)
     maxIdleMinutes = maxIdleMinutes or 5
     if afkThreshold == nil then
-        afkThreshold = math.random((maxIdleMinutes * 60) * 0.6, (maxIdleMinutes * 60) * 0.9)
+        afkThreshold = randomAfkThreshold(maxIdleMinutes)
     end
     local timeDiff = os.difftime(os.time(), lastAfkTime)
     if timeDiff > afkThreshold then
         API.PIdle2()
         lastAfkTime = os.time()
-        afkThreshold = math.random((maxIdleMinutes * 60) * 0.6, (maxIdleMinutes * 60) * 0.9)
+        afkThreshold = randomAfkThreshold(maxIdleMinutes)
         return true
     end
     return false
@@ -1304,6 +1378,11 @@ end
 
 ---@return boolean
 function DX.Game.handleRandomEvents()
+    local now = nowWall()
+    if now - lastRandomEventScan < (DX.Game.randomEventScanInterval or 1.0) then
+        return false
+    end
+    lastRandomEventScan = now
     local ok, arr = pcall(API.GetAllObjArrayInteract, { 19884, 26022, 27228, 27297, 28411, 30599, 15451 }, 20, { 1 })
     local F_obj = ok and stateToTable(arr) or nil
     if F_obj ~= nil and #F_obj > 0 then
@@ -1319,8 +1398,9 @@ end
 
 ---@return boolean
 function DX.Game.canUseLodestone()
-    local vb = API.VB_FindPSett(7994)
-    return vb.state == -1 or vb.stateAlt == -1
+    local ok, vb = pcall(API.VB_FindPSett, 7994)
+    local t = type(vb)
+    return ok and (t == "table" or t == "userdata") and (vb.state == -1 or vb.stateAlt == -1) or false
 end
 
 DX.Wait = {}
@@ -1329,7 +1409,16 @@ DX.Wait = {}
 ---@param jitterMin number|nil
 ---@param jitterMax number|nil
 function DX.Wait.sleep(ms, jitterMin, jitterMax)
-    API.RandomSleep2(ms + math.random(jitterMin or 0, jitterMax or 0), 0, 0)
+    ms = math.max(0, math.floor(tonumber(ms) or 0))
+    local jmin = math.floor(tonumber(jitterMin) or 0)
+    local jmax = math.floor(tonumber(jitterMax) or jmin)
+    if jmax < jmin then jmin, jmax = jmax, jmin end
+    if jmax > jmin then
+        ms = ms + math.random(jmin, jmax)
+    else
+        ms = ms + jmin
+    end
+    API.RandomSleep2(ms, 0, 0)
 end
 
 ---@param ms number
@@ -1349,40 +1438,56 @@ function DX.Wait.forCondition(cond, timeoutSec, label, opts)
     local checkLoopy = opts.checkLoopy ~= false
     local quiet = opts.quiet == true
     label = label or "condition"
-    local startTime = os.time()
-    local lastRandomEventCheck = 0
-    while not cond() do
-        if randomEvents and os.time() ~= lastRandomEventCheck then
-            API.DoRandomEvents()
-            lastRandomEventCheck = os.time()
+    timeoutSec = tonumber(timeoutSec) or 10
+    if type(cond) ~= "function" then
+        if not quiet then print("Wait for " .. label .. " failed: condition is not a function") end
+        return false
+    end
+
+    local startTime = nowWall()
+    local lastRandomEventCheck = -math.huge
+    local lastCondError = nil
+    while true do
+        -- Evaluate once per poll. Entity scans are expensive, and the previous
+        -- while+final-check shape called hot conditions twice per iteration.
+        local ok, met = pcall(cond)
+        if ok and met then
+            if not quiet then
+                print("Sleep condition met for " .. label)
+            end
+            return true
         end
-        if os.difftime(os.time(), startTime) >= timeoutSec then
+        if not ok and lastCondError ~= met then
+            lastCondError = met
+            if not quiet then
+                print("Wait condition error for " .. label .. ": " .. tostring(met))
+            end
+        end
+
+        if nowWall() - startTime >= timeoutSec then
             if not quiet then
                 print("Stopped waiting for " .. label .. " after " .. timeoutSec .. " seconds.")
             end
-            break
+            return false
+        end
+        if randomEvents and nowWall() - lastRandomEventCheck >= 1.0 then
+            API.DoRandomEvents()
+            lastRandomEventCheck = nowWall()
         end
         if checkLoopy and not API.Read_LoopyLoop() then
             if not quiet then
                 print("Script exited - breaking sleep.")
             end
-            break
+            return false
         end
         if stateChecks and not DX.Game.stateChecks() then
             if not quiet then
                 print("State checks failed - breaking sleep.")
             end
-            break
+            return false
         end
         API.RandomSleep2(50, 0, 0)
     end
-    if cond() then
-        if not quiet then
-            print("Sleep condition met for " .. label)
-        end
-        return true
-    end
-    return false
 end
 
 ---@param n number
@@ -1466,20 +1571,131 @@ stateToTable = function(x)
     return t2
 end
 
----@return table|nil { id -> qty } for all inventory items, or nil on read failure
-local function stateInvMap()
+---Read a buff/debuff bar as a normalized Lua array. Returns nil when the API read fails.
+---@param debuff boolean|nil
+---@return table|nil
+local function buffbarArray(debuff)
+    local fn = debuff and API.DeBuffbar_GetAllIDs or API.Buffbar_GetAllIDs
+    local ok, arr = pcall(fn, false)
+    if not ok or arr == nil then return nil end
+    return stateToTable(arr)
+end
+
+---Interface scans can return nil/empty when a widget closes or lags. Normalize
+---the result to an empty Lua array instead of letting callers index nil.
+---@return table
+local function scanInterface(target_under, lv_IDs)
+    if type(API.ScanForInterfaceTest2Get) ~= "function" then return {} end
+    local ok, arr = pcall(API.ScanForInterfaceTest2Get, target_under, lv_IDs)
+    if not ok or arr == nil then return {} end
+    arr = stateToTable(arr)
+    return type(arr) == "table" and arr or {}
+end
+
+---Protected player-coordinate reads. Coordinate memory can transiently fail
+---during teleports/floor changes; callers treat nil as "not there yet".
+---@return FFPOINT|nil
+local function safePlayerCoord()
+    if type(API.PlayerCoord) ~= "function" then return nil end
+    local ok, coord = pcall(API.PlayerCoord)
+    local t = type(coord)
+    return (ok and (t == "table" or t == "userdata")) and coord or nil
+end
+
+---@return string|nil
+local function safeLocalPlayerName()
+    if type(API.GetLocalPlayerName) ~= "function" then return nil end
+    local ok, name = pcall(API.GetLocalPlayerName)
+    return (ok and type(name) == "string" and name ~= "") and name or nil
+end
+
+---Movement flags can fail transiently; failure reads as not moving so walkers retry.
+---@param playerName string|nil
+---@return boolean
+local function safeIsPlayerMoving(playerName)
+    if type(API.IsPlayerMoving_) ~= "function" then return false end
+    local ok, moving = pcall(API.IsPlayerMoving_, playerName)
+    return ok and moving and true or false
+end
+
+---@return FFPOINT|nil
+local function safePlayerCoordfloat()
+    if type(API.PlayerCoordfloat) ~= "function" then return nil end
+    local ok, coord = pcall(API.PlayerCoordfloat)
+    local t = type(coord)
+    return (ok and (t == "table" or t == "userdata")) and coord or nil
+end
+
+---Protected object-scene scan returning a normalized Lua array, or nil on API failure.
+---@param fn function
+---@return table|nil
+local function objectArray(fn, ...)
+    if type(fn) ~= "function" then return nil end
+    local ok, arr = pcall(fn, ...)
+    if not ok or arr == nil then return nil end
+    return stateToTable(arr)
+end
+
+---Protected legacy-container read returning a normalized Lua array (empty on failure).
+---@return table
+local function containerArray(containerId)
+    if type(API.Container_Get_all) ~= "function" then return {} end
+    local ok, arr = pcall(API.Container_Get_all, containerId)
+    if not ok or arr == nil then return {} end
+    arr = stateToTable(arr)
+    return type(arr) == "table" and arr or {}
+end
+
+---Protected numeric percent-style API read. Missing/failed reads count as zero.
+---@param fn function|nil
+---@return number
+local function percentRead(fn)
+    if type(fn) ~= "function" then return 0 end
+    local ok, value = pcall(fn)
+    return (ok and tonumber(value)) or 0
+end
+
+---Protected direct varbit read for vendored helpers. Prefer DX.Vars for new code.
+---@param id number
+---@return number|nil
+local function safeVarbitValue(id)
+    if type(API.GetVarbitValue) ~= "function" then return nil end
+    local ok, value = pcall(API.GetVarbitValue, id)
+    return (ok and tonumber(value)) or nil
+end
+
+---Protected legacy inventory count. Missing/failed client reads count as zero.
+---@param item number|string
+---@return number
+local function inventoryItemCount(item)
+    if type(Inventory) ~= "table" and type(Inventory) ~= "userdata" then return 0 end
+    local ok, count = pcall(function() return Inventory:InvItemcount(item) end)
+    return (ok and tonumber(count)) or 0
+end
+
+---@return table|nil { id -> qty }, table|nil { id -> name }
+local function stateInvSnapshot()
     local ok, items = pcall(function() return Inventory:GetItems() end)
-    if not ok or items == nil then return nil end
+    if not ok or items == nil then return nil, nil end
     items = stateToTable(items)
-    if type(items) ~= "table" then return nil end
-    local map = {}
+    if type(items) ~= "table" then return nil, nil end
+    local map, names = {}, {}
     for _, it in pairs(items) do
         if type(it) == "table" then
-            local id = it.id or it.item_id or it.itemid1
-            local qty = it.amount or it.item_stack or it.itemid1_size or 1
-            if id and id > 0 then map[id] = (map[id] or 0) + qty end
+            local id = tonumber(it.id or it.item_id or it.itemid1)
+            local qty = tonumber(it.amount or it.item_stack or it.itemid1_size) or 1
+            if id and id > 0 then
+                map[id] = (map[id] or 0) + qty
+                if names[id] == nil then names[id] = it.name or it.item_name or it.textitem end
+            end
         end
     end
+    return map, names
+end
+
+---@return table|nil { id -> qty } for all inventory items, or nil on read failure
+local function stateInvMap()
+    local map = stateInvSnapshot()
     return map
 end
 
@@ -1519,12 +1735,14 @@ function DX.State.newTracker(opts)
     return setmetatable({
         xpSkills = opts.xpSkills or {},
         snap = nil,
-        lastChange = os.clock(),
+        lastChange = nowWall(),
+        lastGain = -math.huge,
+        lastPosChange = -math.huge,
     }, StateTracker)
 end
 
 function StateTracker:_snapshot()
-    local s = { t = os.clock() }
+    local s = { t = nowWall() }
     local ok, coord = pcall(API.PlayerCoordfloat)
     if ok and coord then
         s.x, s.y, s.z = coord.x, coord.y, coord.z
@@ -1570,6 +1788,11 @@ function StateTracker:sample()
         ch.any = ch.pos or ch.moving or ch.inv or ch.xp
     end
     if ch.any then self.lastChange = s.t end
+    -- The first sample only establishes a baseline; it must not look like
+    -- productive progress. Subsequent inventory/XP deltas are the channeling
+    -- signal, while position deltas are the reliable movement signal.
+    if prev ~= nil and (ch.inv or ch.xp) then self.lastGain = s.t end
+    if prev ~= nil and ch.pos then self.lastPosChange = s.t end
     self.snap = s
     return s, ch
 end
@@ -1577,7 +1800,7 @@ end
 ---Seconds since the last observable change (call sample() first).
 ---@return number
 function StateTracker:idleSec()
-    return os.clock() - self.lastChange
+    return nowWall() - self.lastChange
 end
 
 ---True if any observable changed within the last windowSec.
@@ -1595,8 +1818,13 @@ function StateTracker:isChanneling(windowSec)
     local s = self.snap
     if s == nil then self:sample() s = self.snap end
     if s == nil then return false end
-    if s.moving then return false end
-    return self:idleSec() <= (windowSec or 8)
+    local now = nowWall()
+    local moving = s.moving == true
+    if s.x ~= nil and self.lastPosChange ~= nil then
+        moving = (now - self.lastPosChange) <= 0.75
+    end
+    if moving then return false end
+    return (now - (self.lastGain or -math.huge)) <= (windowSec or 8)
 end
 
 ---Block until any observable change occurs or timeout.
@@ -1604,13 +1832,13 @@ end
 ---@return boolean true if progress was observed
 function StateTracker:waitForProgress(timeoutSec)
     local baseline = self.snap or select(1, self:sample())
-    local t0 = os.clock()
-    while os.clock() - t0 < (timeoutSec or 10) do
+    local t0 = nowWall()
+    while nowWall() - t0 < (timeoutSec or 10) do
         if not API.Read_LoopyLoop() then return false end
         API.RandomSleep2(150, 50, 100)
         local s = self:sample()
         local prev = baseline
-        if (s.x ~= prev.x) or (s.y ~= prev.y) or invChanged(s.inv, prev.inv) then
+        if (s.x ~= prev.x) or (s.y ~= prev.y) or (s.z ~= prev.z) or invChanged(s.inv, prev.inv) then
             return true
         end
         if s.xp and prev.xp then
@@ -1622,39 +1850,43 @@ end
 
 DX.Interface = {}
 
+local function interfaceState()
+    return DX.Vars.state(DX.Vars.ID.INTERFACE_STATE) or -1
+end
+
 ---@return boolean
 function DX.Interface.isWorldSelectionOpen()
-    return API.VB_FindPSett(2874, 1, 0).state == 61
+    return interfaceState() == 61
 end
 
 ---@return boolean
 function DX.Interface.isCraftingOpen()
-    return API.VB_FindPSett(2874, 1, 0).state == 1310738
+    return interfaceState() == 1310738
 end
 
 ---@return boolean
 function DX.Interface.isChooseOptionOpen()
-    return API.VB_FindPSett(2874, 1, 0).state == 12
+    return interfaceState() == 12
 end
 
 ---@return boolean
 function DX.Interface.isCookingOpen()
-    return API.VB_FindPSett(2874, 1, 0).state == 18
+    return interfaceState() == 18
 end
 
 ---@return boolean
 function DX.Interface.isSmeltingOpen()
-    return API.VB_FindPSett(2874, 1, 0).state == 85
+    return interfaceState() == 85
 end
 
 ---@return boolean
 function DX.Interface.isTeleportSeedOpen()
-    return API.VB_FindPSett(2874, 1, 0).state == 13
+    return interfaceState() == 13
 end
 
 ---@return boolean
 function DX.Interface.isNoneOpen()
-    return API.VB_FindPSett(2874, 1, 0).state == 0
+    return interfaceState() == 0
 end
 
 function DX.Interface.openInventory()
@@ -1680,7 +1912,12 @@ end
 function DX.Interface.lootAll(opts)
     opts = opts or {}
     if API.DoAction_Loot_p then
-        local tile = opts.tile or API.PlayerCoordfloat()
+        local tile = opts.tile
+        if tile == nil then
+            local okTile, playerTile = pcall(API.PlayerCoordfloat)
+            if not okTile or playerTile == nil then return nil end
+            tile = playerTile
+        end
         if API.DoAction_Loot_p(opts.ids or {}, opts.names or {}, opts.maxdist or 20,
             tile, opts.radius or 20, opts.options) then
             return true
@@ -1688,7 +1925,8 @@ function DX.Interface.lootAll(opts)
     end
     DX.Interface.openLootWindow()
     if not API.LootWindowOpen_2() then return end
-    local data = stateToTable(API.LootWindow_GetData())
+    local okLoot, rawLoot = pcall(API.LootWindow_GetData)
+    local data = okLoot and stateToTable(rawLoot) or nil
     local first = data and (data[1] or data[0])
     if first and (first.itemid1 or 0) > 0 then
         API.DoAction_LootAll_Button()
@@ -1733,7 +1971,10 @@ DX.Player = {}
 ---@param area table {x1, y1, x2, y2} rectangle or array of points with .x/.y
 ---@return boolean
 function DX.Player.coordInArea(coord, area)
-    if coord.z ~= API.PlayerCoord().z then
+    local coordType, areaType = type(coord), type(area)
+    if (coordType ~= "table" and coordType ~= "userdata") or areaType ~= "table" then return false end
+    local okPos, playerPos = pcall(API.PlayerCoord)
+    if not okPos or playerPos == nil or coord.z ~= playerPos.z then
         return false
     end
     local poly
@@ -1770,7 +2011,9 @@ end
 ---@param area table
 ---@return boolean
 function DX.Player.inArea(area)
-    return DX.Player.coordInArea(API.PlayerCoord(), area)
+    local ok, coord = pcall(API.PlayerCoord)
+    if not ok or coord == nil then return false end
+    return DX.Player.coordInArea(coord, area)
 end
 
 ---@param rect table {x1, x2, y1, y2}
@@ -1793,7 +2036,9 @@ end
 ---@return boolean
 function DX.Player.isTargeting(name)
     if DX.Player.hasTarget() then
-        return API.ReadLpInteracting().Name == name
+        local ok, target = pcall(API.ReadLpInteracting)
+        local targetType = type(target)
+        return ok and (targetType == "table" or targetType == "userdata") and target.Name == name
     end
     return false
 end
@@ -1812,6 +2057,7 @@ function DX.Player.waitForTarget(loops)
         if interact ~= 0 then
             return interact
         end
+        DX.Wait.sleep(50, 0, 0)
     end
     return 0
 end
@@ -1825,11 +2071,14 @@ function DX.Player.waitForTargetId(id, loops)
         if interact == id then
             return true
         end
-        if API.VB_FindPSettinOrder(11625, 0).state == -1 then
+        if (DX.Vars.stateInOrder(11625) or 0) == -1 then
             return true
         end
+        DX.Wait.sleep(50, 0, 0)
     end
-    local boss = API.GetAllObjArray1({ id }, 50, { 1 })[1]
+    local ok, bosses = pcall(API.GetAllObjArray1, { id }, 50, { 1 })
+    local boss = ok and stateToTable(bosses) or nil
+    boss = type(boss) == "table" and boss[1] or nil
     if boss ~= nil and boss.Life == 0 then
         return true
     end
@@ -1841,26 +2090,42 @@ end
 function DX.Player.moveAndAttack(tile, npcId)
     API.DoAction_Tile(tile)
     API.RandomSleep2(600, 0, 50)
-    API.WaitUntilMovingEnds(2, 2)
+    DX.Walk.waitSettled(2, 2)
     API.DoAction_NPC(0x2a, API.OFF_ACT_AttackNPC_route, { npcId }, 50)
 end
 
 ---@return boolean
 function DX.Player.isAuraActive()
-    return API.VB_FindPSett(7702).state > 0
+    return (DX.Vars.state(DX.Vars.ID.AURA_ACTIVE) or 0) > 0
 end
 
 DX.Ability = {}
 
+local function abilityById(id)
+    if type(API.GetABs_id) ~= "function" then return nil end
+    local ok, ab = pcall(API.GetABs_id, id)
+    local t = type(ab)
+    return (ok and (t == "table" or t == "userdata")) and ab or nil
+end
+
+local function abilityByName(name, exact)
+    if type(API.GetABs_name) ~= "function" then return nil end
+    local ok, ab = pcall(API.GetABs_name, name, exact == true)
+    local t = type(ab)
+    return (ok and (t == "table" or t == "userdata")) and ab or nil
+end
+
 local function resolveAbility(x)
     if type(x) == "number" then
-        return API.GetABs_id(x)
-    end
-    if type(x) == "string" then
-        return API.GetABs_name(x, false)
-    end
-    if (type(x) == "table" or type(x) == "userdata") and x.name ~= nil then
-        return API.GetABs_name(x.name, false)
+        return abilityById(x)
+    elseif type(x) == "string" then
+        return abilityByName(x, false)
+    elseif type(x) == "table" or type(x) == "userdata" then
+        local name
+        pcall(function() name = x.name end)
+        if type(name) == "string" then
+            return abilityByName(name, false)
+        end
     end
     return nil
 end
@@ -1906,18 +2171,16 @@ end
 ---@param name string
 ---@return boolean
 function DX.Ability.canUse(name)
-    local skillFound = API.GetABs_name1(name)
-    if skillFound.id == 0 then
+    local ok, skillFound = pcall(API.GetABs_name1, name)
+    local t = type(skillFound)
+    if not ok or (t ~= "table" and t ~= "userdata") or skillFound.id == 0 then
         return false
     end
-    if not skillFound.enabled then
-        return false
-    end
-    return true
+    return skillFound.enabled == true
 end
 
 local function findBarWithQueuedSkill()
-    local queuedBar = API.VB_FindPSettinOrder(5861, 0).state
+    local queuedBar = DX.Vars.stateInOrder(DX.Vars.ID.QUEUED_ABILITY) or 0
     if queuedBar == 0 then return nil end
     if queuedBar == 1003 then return 0 end
     if queuedBar == 1032 then return 1 end
@@ -1929,7 +2192,7 @@ end
 
 ---@return boolean
 function DX.Ability.anyQueued()
-    return API.VB_FindPSettinOrder(5861, 0).state ~= 0
+    return (DX.Vars.stateInOrder(DX.Vars.ID.QUEUED_ABILITY) or 0) ~= 0
 end
 
 ---@param name string
@@ -1938,9 +2201,10 @@ function DX.Ability.isQueued(name)
     if not DX.Ability.anyQueued() then return false end
     local barNumber = findBarWithQueuedSkill()
     if barNumber == nil then return false end
-    local skillbar = API.GetAB_name(barNumber, name)
-    local slot = API.VB_FindPSettinOrder(4164, 0).state
-    if slot == 0 then return false end
+    local ok, skillbar = pcall(API.GetAB_name, barNumber, name)
+    local slot = DX.Vars.stateInOrder(DX.Vars.ID.ABILITY_SLOT) or 0
+    local skillbarType = type(skillbar)
+    if slot == 0 or not ok or (skillbarType ~= "table" and skillbarType ~= "userdata") then return false end
     if skillbar.slot == slot then return true end
     return false
 end
@@ -1950,16 +2214,16 @@ end
 function DX.Ability.canQueue(name)
     if DX.Ability.isQueued(name) then return false end
     if DX.Ability.canUse(name) then
-        local skillFound = API.GetABs_name1(name)
-        if skillFound.cooldown_timer < 6 then return true end
+        local ok, skillFound = pcall(API.GetABs_name1, name)
+        if ok and (type(skillFound) == "table" or type(skillFound) == "userdata") and (skillFound.cooldown_timer or 999) < 6 then return true end
     end
     return false
 end
 
 ---@return boolean
 function DX.Ability.surge()
-    if DX.Ability.canUse("Surge") then
-        local surgeAB = API.GetABs_name1("Surge")
+    local surgeAB = resolveAbility("Surge")
+    if abilityReady(surgeAB) then
         return API.DoAction_Ability_Direct(surgeAB, 1, API.OFF_ACT_GeneralInterface_route)
     end
     return false
@@ -1978,7 +2242,7 @@ DX.Prayer = {}
 
 ---@return boolean
 function DX.Prayer.isTabOpen()
-    return API.VB_FindPSettinOrder(3172, 1).state == 1
+    return (DX.Vars.stateInOrder(3172, 1) or -1) == 1
 end
 
 ---@return boolean
@@ -1988,18 +2252,22 @@ end
 
 ---@return boolean
 function DX.Prayer.usingNormal()
-    return API.VB_FindPSettinOrder(3277, 0).state & 1 == 0
+    local state = DX.Vars.stateInOrder(3277)
+    return state ~= nil and (state & 1) == 0
 end
 
 ---@return boolean
 function DX.Prayer.usingCurses()
-    return API.VB_FindPSettinOrder(3277, 0).state & 1 == 1
+    local state = DX.Vars.stateInOrder(3277)
+    return state ~= nil and (state & 1) == 1
 end
 
 ---@param buffId number
 ---@return boolean
 function DX.Prayer.isActive(buffId)
-    return API.Buffbar_GetIDstatus(buffId, false).found
+    local ok, buff = pcall(API.Buffbar_GetIDstatus, buffId, false)
+    local t = type(buff)
+    return ok and (t == "table" or t == "userdata") and buff.found == true
 end
 
 ---@return boolean
@@ -2024,13 +2292,13 @@ end
 
 ---@return boolean
 function DX.Prayer.isDeflectNecro()
-    return API.VB_FindPSettinOrder(5859, 0).state >> 16 & 0xffff == 2
+    return ((DX.Vars.stateInOrder(5859) or 0) >> 16 & 0xffff) == 2
 end
 
 ---@param abilityId number
 ---@param buffId number
 function DX.Prayer.activate(abilityId, buffId)
-    if API.Buffbar_GetIDstatus(buffId, false).found then
+    if DX.Prayer.isActive(buffId) then
         return true
     end
     return DX.Ability.use(abilityId)
@@ -2040,7 +2308,7 @@ end
 ---@param buffId number
 ---@return boolean
 function DX.Prayer.deactivate(abilityId, buffId)
-    if not API.Buffbar_GetIDstatus(buffId, false).found then
+    if not DX.Prayer.isActive(buffId) then
         return true
     end
     return DX.Ability.use(abilityId)
@@ -2052,21 +2320,23 @@ local lastRestoreSip = 0
 ---@return boolean true if it drank a restore or used a shard
 function DX.Prayer.restore(thresholdPercent)
     thresholdPercent = thresholdPercent or 50
-    local pray = API.GetPrayPrecent()
+    local pray = percentRead(API.GetPrayPrecent)
     if pray >= thresholdPercent or os.time() - lastRestoreSip < 2 then
         return false
     end
     lastRestoreSip = os.time()
-    local elvenCD = API.DeBuffbar_GetIDstatus(DX.Data.DebuffIds.ElvenShard, false)
-    local elvenFound = Inventory:InvItemcount(DX.Data.DebuffIds.ElvenShard)
-    if not elvenCD.found and elvenFound > 0 then
+    local okElvenCD, elvenCD = pcall(API.DeBuffbar_GetIDstatus, DX.Data.DebuffIds.ElvenShard, false)
+    local elvenFound = inventoryItemCount(DX.Data.DebuffIds.ElvenShard)
+    if not okElvenCD then elvenCD = nil end
+    local elvenType = type(elvenCD)
+    if not ((elvenType == "table" or elvenType == "userdata") and elvenCD.found) and (tonumber(elvenFound) or 0) > 0 then
         print(string.format("[DX] prayer %d%% - using elven shard", pray))
-        API.DoAction_Inventory1(DX.Data.DebuffIds.ElvenShard, 43358, 1, API.OFF_ACT_GeneralInterface_route)
+        API.DoAction_Inventory1(DX.Data.DebuffIds.ElvenShard, 0, 1, API.OFF_ACT_GeneralInterface_route)
         return true
     end
     local restores = 0
     for _, id in ipairs(DX.Data.Potions.SuperRestore) do
-        restores = restores + (Inventory:InvItemcount(id) or 0)
+        restores = restores + inventoryItemCount(id)
     end
     if restores > 0 then
         print(string.format("[DX] prayer %d%% - drinking super restore (%d doses left)", pray, restores))
@@ -2079,7 +2349,7 @@ end
 
 ---@return boolean
 function DX.Prayer.isChronicleAttractionActive()
-    return API.VB_FindPSettinOrder(6890, 0).state >> 16 & 0xffff == 4
+    return ((DX.Vars.stateInOrder(6890) or 0) >> 16 & 0xffff) == 4
 end
 
 ---@return boolean
@@ -2094,10 +2364,10 @@ function DX.Prayer.hasChronicleAttraction()
         DX.Wait.randomSleep(50)
     end
     local chronicleInterface = { { 1458, 4, -1, -1, 0 }, { 1458, 6, -1, 4, 0 }, { 1458, 8, -1, 6, 0 }, { 1458, 40, -1, 8, 0 }, { 1458, 40, 30, 40, 0 } }
-    local inter = API.ScanForInterfaceTest2Get2(false, chronicleInterface)
+    local inter = scanInterface(false, chronicleInterface[#chronicleInterface])
     local hasPrayer = false
-    if (#inter > 0) then
-        hasPrayer = inter[1].xs > 0
+    if type(inter) == "table" and #inter > 0 and inter[1] ~= nil then
+        hasPrayer = (inter[1].xs or 0) > 0
     end
     if not open then
         DX.Prayer.toggleTab()
@@ -2119,24 +2389,24 @@ DX.Magic = {}
 
 ---@return boolean
 function DX.Magic.isNormal()
-    return API.VB_FindPSettinOrder(4, 0).state == 1280
+    return (DX.Vars.stateInOrder(DX.Vars.ID.SPELLBOOK) or -1) == 1280
 end
 
 ---@return boolean
 function DX.Magic.isAncient()
-    return API.VB_FindPSettinOrder(4, 0).state == 1281
+    return (DX.Vars.stateInOrder(DX.Vars.ID.SPELLBOOK) or -1) == 1281
 end
 
 ---@return boolean
 function DX.Magic.isLunar()
-    return API.VB_FindPSettinOrder(4, 0).state == 1282
+    return (DX.Vars.stateInOrder(DX.Vars.ID.SPELLBOOK) or -1) == 1282
 end
 
 ---@param items number[]
 ---@return boolean
 function DX.Magic.highAlch(items)
     for _, item in pairs(items) do
-        if Inventory:InvItemcount(item) > 0 then
+        if inventoryItemCount(item) > 0 then
             if DX.Ability.useSpecial("High Level Alchemy") then
                 if API.DoAction_Inventory2({ item }, 0, 0, API.OFF_ACT_GeneralInterface_route1) then
                     return true
@@ -2151,7 +2421,7 @@ end
 ---@return boolean
 function DX.Magic.disassemble(items)
     for _, item in pairs(items) do
-        if Inventory:InvItemcount(item) > 0 then
+        if inventoryItemCount(item) > 0 then
             if DX.Ability.useSpecial("Disassemble") then
                 if API.DoAction_Inventory2({ item }, 0, 0, API.OFF_ACT_GeneralInterface_route1) then
                     return true
@@ -2171,30 +2441,34 @@ local lastEatWarn, lastEatAttempt = 0, 0
 ---@return boolean
 function DX.Consumables.eat(foodIds, thresholdPercent)
     thresholdPercent = thresholdPercent or 60
-    local hp = API.GetHPrecent()
-    if hp >= thresholdPercent or API.Get_tick() - lastEatAttempt < 4 then
+    local hp = percentRead(API.GetHPrecent)
+    local okTick, currentTick = pcall(API.Get_tick)
+    if not okTick or type(currentTick) ~= "number" then return false end
+    if hp >= thresholdPercent or currentTick - lastEatAttempt < 4 then
         return false
     end
-    local ab = API.GetABs_name("Eat Food")
-    if ab ~= nil and ab.id > 0 then
+    local okFoodAB, ab = pcall(API.GetABs_name, "Eat Food", false)
+    local abType = type(ab)
+    if okFoodAB and (abType == "table" or abType == "userdata") and (ab.id or 0) > 0 then
         print(string.format("[DX] hp %d%% - eating", hp))
         if ab.hotkey ~= nil and ab.hotkey ~= 0 then
             API.KeyboardPress32(ab.hotkey, 0)
         else
             API.DoAction_Ability_Direct(ab, 1, API.OFF_ACT_GeneralInterface_route)
         end
-        lastEatAttempt = API.Get_tick()
+        lastEatAttempt = currentTick
         return true
     end
-    local slot = API.GetAB_id(foodIds or DX.Data.Food)
-    if slot ~= nil and slot.id > 0 then
+    local okFoodSlot, slot = pcall(API.GetAB_ids, foodIds or DX.Data.Food)
+    local slotType = type(slot)
+    if okFoodSlot and (slotType == "table" or slotType == "userdata") and (slot.id or 0) > 0 then
         print(string.format("[DX] hp %d%% - eating (item slot %s)", hp, tostring(slot.id)))
         if slot.hotkey ~= nil and slot.hotkey ~= 0 then
             API.KeyboardPress32(slot.hotkey, 0)
         else
             API.DoAction_Ability_Direct(slot, 1, API.OFF_ACT_GeneralInterface_route)
         end
-        lastEatAttempt = API.Get_tick()
+        lastEatAttempt = currentTick
         return true
     end
     if os.time() - lastEatWarn >= 15 then
@@ -2207,14 +2481,14 @@ end
 ---@return boolean
 function DX.Consumables.isOverloaded()
     for _, id in ipairs(DX.Data.BuffIds.OverloadIcons) do
-        local buff = API.Buffbar_GetIDstatus(id, false)
-        if buff ~= nil and buff.found then
+        local okBuff, buff = pcall(API.Buffbar_GetIDstatus, id, false)
+        if okBuff and buff ~= nil and buff.found then
             return true
         end
     end
     for _, id in ipairs(DX.Data.Potions.Overload) do
-        local buff = API.Buffbar_GetIDstatus(id, false)
-        if buff ~= nil and buff.found then
+        local okBuff, buff = pcall(API.Buffbar_GetIDstatus, id, false)
+        if okBuff and buff ~= nil and buff.found then
             return true
         end
     end
@@ -2233,7 +2507,7 @@ function DX.Consumables.drinkOverload()
         return true
     end
     for _, id in ipairs(DX.Data.Potions.Overload) do
-        if (Inventory:InvItemcount(id) or 0) > 0 then
+        if inventoryItemCount(id) > 0 then
             print(string.format("[DX] overload expired - drinking dose (id %d)", id))
             return API.DoAction_Inventory2(DX.Data.Potions.Overload, 0, 1, API.OFF_ACT_GeneralInterface_route)
         end
@@ -2248,9 +2522,9 @@ end
 ---@param potionIds number[]
 ---@param buffId number
 function DX.Consumables.drink(potionIds, buffId)
-    local buff = API.Buffbar_GetIDstatus(buffId, false)
-    if buff.found then
-        return
+    local ok, buff = pcall(API.Buffbar_GetIDstatus, buffId, false)
+    if ok and buff ~= nil and buff.found then
+        return false
     end
     return API.DoAction_Inventory2(potionIds, 0, 1, API.OFF_ACT_GeneralInterface_route)
 end
@@ -2261,7 +2535,7 @@ function DX.Consumables.hasItems(requirements)
     for _, obj in pairs(requirements) do
         local count = obj.count
         for _, item in pairs(obj.items) do
-            local c = Inventory:InvItemcount(item)
+            local c = inventoryItemCount(item)
             count = count - c
         end
         if count > 0 then
@@ -2275,8 +2549,8 @@ DX.Necro = {}
 
 ---@return number
 function DX.Necro.necrosisStacks()
-    local buff = API.Buffbar_GetIDstatus(DX.Data.BuffIds.Necrosis, false)
-    if buff ~= nil then
+    local okNecroBuff, buff = pcall(API.Buffbar_GetIDstatus, DX.Data.BuffIds.Necrosis, false)
+    if okNecroBuff and buff ~= nil then
         return tonumber(buff.conv_text) or 0
     end
     return 0
@@ -2284,8 +2558,8 @@ end
 
 ---@return number
 function DX.Necro.soulStacks()
-    local buff = API.Buffbar_GetIDstatus(DX.Data.BuffIds.ResidualSouls, false)
-    if buff ~= nil then
+    local okSoulBuff, buff = pcall(API.Buffbar_GetIDstatus, DX.Data.BuffIds.ResidualSouls, false)
+    if okSoulBuff and buff ~= nil then
         return tonumber(buff.conv_text) or 0
     end
     return 0
@@ -2293,19 +2567,21 @@ end
 
 ---@return boolean
 function DX.Necro.conjuresAlive()
-    local buff = API.Buffbar_GetIDstatus(DX.Data.BuffIds.SkeletonWarrior, false)
-    return buff.found
+    local ok, buff = pcall(API.Buffbar_GetIDstatus, DX.Data.BuffIds.SkeletonWarrior, false)
+    return ok and buff ~= nil and buff.found == true
 end
 
 ---@return boolean
 function DX.Necro.inLivingDeath()
-    local buff = API.Buffbar_GetIDstatus(DX.Data.BuffIds.LivingDeath, false)
-    return buff.found
+    local ok, buff = pcall(API.Buffbar_GetIDstatus, DX.Data.BuffIds.LivingDeath, false)
+    return ok and buff ~= nil and buff.found == true
 end
 
 ---@return boolean
 function DX.Necro.canUseSpec()
-    local debuffs = API.DeBuffbar_GetAllIDs()
+    local ok, debuffs = pcall(API.DeBuffbar_GetAllIDs, false)
+    if not ok then return false end
+    debuffs = stateToTable(debuffs) or {}
     local specCooldown = false
     for _, a in pairs(debuffs) do
         if a.id == DX.Data.DebuffIds.SpecCooldown or a.id == DX.Data.DebuffIds.NecroSpecCooldown then
@@ -2446,7 +2722,7 @@ DX.Summoning = {}
 
 ---@return number minutes left on the familiar
 function DX.Summoning.familiarMinutesLeft()
-    local value = API.VB_FindPSettinOrder(1786, 0).state
+    local value = DX.Vars.stateInOrder(1786) or 0
     if value == 0 then return 0 end
     return (math.floor(value / 2.1333333)) / 60
 end
@@ -2457,7 +2733,7 @@ function DX.Summoning.renewAtWarRetreat(pouchId)
     if not DX.Player.inRect(DX.Data.Locations.WarRetreat) then
         DX.WarRetreat.teleport()
         API.RandomSleep2(1200, 600, 1200)
-        API.WaitUntilMovingEnds()
+        DX.Walk.waitSettled()
     end
     if API.GetSummoningPoints_() < 300 then
         API.DoAction_Object1(0x3d, API.OFF_ACT_GeneralObject_route0, { DX.Data.Objects.WarAltar }, 50)
@@ -2468,7 +2744,7 @@ function DX.Summoning.renewAtWarRetreat(pouchId)
     if not API.BankOpen2() then
         API.DoAction_Object1(0x2e, API.OFF_ACT_GeneralObject_route1, { DX.Data.Objects.WarRetreatBank }, 50)
         API.RandomSleep2(600, 0, 0)
-        API.WaitUntilMovingEnds()
+        DX.Walk.waitSettled()
     end
     if API.BankOpen2() then
         API.KeyboardPress2(0x33, 0, 50)
@@ -2483,7 +2759,7 @@ function DX.Summoning.renewAtWarRetreat(pouchId)
     end
     API.DoAction_Inventory2({ pouchId }, 0, 1, API.OFF_ACT_GeneralInterface_route)
     API.RandomSleep2(600, 100, 300)
-    API.WaitUntilMovingEnds()
+    DX.Walk.waitSettled()
     DX.Interface.openInventory()
     return true
 end
@@ -2519,17 +2795,17 @@ function DX.WarRetreat.prepare(requirements, renewFamiliar, pouchId)
     end
     API.DoAction_Object_string1(0x33, API.OFF_ACT_GeneralObject_route3, { "Bank chest" }, 50, true)
     API.RandomSleep2(1200, 0, 200)
-    API.WaitUntilMovingEnds()
+    DX.Walk.waitSettled()
     if not DX.Consumables.hasItems(requirements) then
         return false
     end
-    if API.GetHPrecent() < 90 then
-        DX.Wait.forCondition(function() return API.GetHPrecent() > 90 end, 10, "wait for hp full")
+    if percentRead(API.GetHPrecent) < 90 then
+        DX.Wait.forCondition(function() return percentRead(API.GetHPrecent) > 90 end, 10, "wait for hp full")
     end
-    if API.GetPrayPrecent() < 90 then
+    if percentRead(API.GetPrayPrecent) < 90 then
         API.DoAction_Object1(0x3d, API.OFF_ACT_GeneralObject_route0, { DX.Data.Objects.WarAltar }, 50)
         API.RandomSleep2(600, 0, 0)
-        DX.Wait.forCondition(function() return API.GetPrayPrecent() > 90 end, 5, "Wait for prayer")
+        DX.Wait.forCondition(function() return percentRead(API.GetPrayPrecent) > 90 end, 5, "Wait for prayer")
     end
     return true
 end
@@ -2563,31 +2839,46 @@ function DX.Skilling.oreBoxCount(oreId)
     if vb == nil then
         return -1
     end
-    return API.VB_FindPSett(vb).state >> 0 & 0x3fff
+    return (DX.Vars.state(vb) or 0) >> 0 & 0x3fff
 end
 
 ---@param rune table {ID=n, INV_VB=n}
 ---@return number
 function DX.Skilling.runeCount(rune)
-    return API.VB_FindPSettinOrder(rune.INV_VB, 1).state
+    return DX.Vars.stateInOrder(rune.INV_VB, 1) or 0
 end
 
 ---@param itemId number
 ---@return boolean
 function DX.Skilling.noteItem(itemId)
-    local inventory = API.ReadInvArrays33()
+    -- Prefer the maintained native inventory action; ReadInvArrays33 does not
+    -- expose stable item fields in-client on current builds.
+    if Inventory ~= nil and type(Inventory.NoteItem) == "function" then
+        local ok, result = pcall(function() return Inventory:NoteItem(itemId) end)
+        if ok and type(result) == "boolean" then return result end
+    end
+
+    local okInv, rawInventory = pcall(API.ReadInvArrays33)
+    local inventory = okInv and stateToTable(rawInventory) or nil
+    if type(inventory) ~= "table" then
+        API.logError("Could not read inventory for noteItem")
+        return false
+    end
     local notepaper = {}
     local itemToNote = {}
     local foundNotepaper = false
     local foundItem = false
     for i = 1, #inventory do
-        if inventory[i].item_id == 43045 or inventory[i].item_id == 30372 then
-            notepaper = inventory[i]
-            foundNotepaper = true
-        end
-        if inventory[i].item_id == itemId then
-            itemToNote = inventory[i]
-            foundItem = true
+        local entry = inventory[i]
+        if type(entry) == "table" or type(entry) == "userdata" then
+            if entry.item_id == 43045 or entry.item_id == 30372 then
+                notepaper = entry
+                foundNotepaper = true
+            end
+            if entry.item_id == itemId then
+                itemToNote = entry
+                foundItem = true
+            end
         end
     end
     if not foundNotepaper then
@@ -2598,6 +2889,10 @@ function DX.Skilling.noteItem(itemId)
     if not foundItem then
         API.logError("Couldn't find item with id:" .. tostring(itemId))
         print("Couldn't find item with id:", itemId)
+        return false
+    end
+    if type(notepaper.item_interface) ~= "table" or type(itemToNote.item_interface) ~= "table" then
+        API.logError("Inventory interface coordinates unavailable for noteItem")
         return false
     end
     API.DoAction_Interface(0x24, notepaper.item_id, 0, notepaper.item_interface.x,
@@ -2712,12 +3007,15 @@ end
 ----------------------------------------------------------------------------------------------------
 DX.Scan = {}
 DX.Scan.TTL = 0.25 -- seconds
+DX.Scan.MAX_ENTRIES = 256 -- hard cap; coordinate-bearing keys otherwise grow unbounded in custom loops
 
-local scanCache = {} -- key -> { t=os.clock(), v=result }
+local scanCache = {} -- key -> { t=nowWall(), v=result }
+local scanCacheSize = 0
 
 ---Drop every cached entry. Call at the top of each main-loop iteration.
 function DX.Scan.flush()
     scanCache = {}
+    scanCacheSize = 0
 end
 
 ---Fetch-or-compute a memoized value.
@@ -2725,10 +3023,27 @@ end
 ---@param fn function performs the real read, returns the value to cache
 ---@return any fn's result (cached or fresh)
 function DX.Scan.get(key, fn)
+    local now = nowWall()
     local e = scanCache[key]
-    if e and (os.clock() - e.t) < DX.Scan.TTL then return e.v end
+    if e and (now - e.t) < DX.Scan.TTL then return e.v end
+
+    if e == nil and scanCacheSize >= (DX.Scan.MAX_ENTRIES or 256) then
+        -- Prefer pruning expired entries; if callers use many coordinate-unique
+        -- keys inside one TTL window, fall back to clearing the small cache.
+        for k, entry in pairs(scanCache) do
+            if now - entry.t >= DX.Scan.TTL then
+                scanCache[k] = nil
+                scanCacheSize = scanCacheSize - 1
+            end
+        end
+        if scanCacheSize >= (DX.Scan.MAX_ENTRIES or 256) then
+            DX.Scan.flush()
+        end
+    end
+
     local v = fn()
-    scanCache[key] = { t = os.clock(), v = v }
+    if scanCache[key] == nil then scanCacheSize = scanCacheSize + 1 end
+    scanCache[key] = { t = nowWall(), v = v }
     return v
 end
 
@@ -2827,7 +3142,7 @@ end
 ---@return AllObject|nil
 function DX.Objects.firstNear(ids, tile, maxdist, types)
     local key = DX.Scan.key("o2", ids, maxdist or 25, types or DX.Objects.TYPES)
-        .. "|" .. math.floor(tile.x) .. "," .. math.floor(tile.y)
+        .. "|" .. math.floor(tile.x) .. "," .. math.floor(tile.y) .. "," .. math.floor(tile.z or 0)
     return DX.Scan.get(key, function()
         local ok, arr = pcall(API.GetAllObjArray2, idList(ids), maxdist or 25, types or DX.Objects.TYPES, tile)
         if not ok then return nil end
@@ -3080,7 +3395,8 @@ end
 ---@return boolean true when at least one item was taken
 function DX.Ground.loot(opts)
     opts = opts or {}
-    local tile = opts.tile or API.PlayerCoordfloat()
+    local tile = opts.tile or safePlayerCoordfloat()
+    if tile == nil then return false end
     return API.DoAction_Loot_p(opts.ids or {}, opts.names or {}, opts.maxdist or 20,
         tile, opts.radius or 20, opts.options)
 end
@@ -3093,7 +3409,8 @@ DX.Walk = {}
 ---@param tile FFPOINT|WPOINT
 ---@return number straight-line tile distance from the player
 function DX.Walk.distTo(tile)
-    local p = API.PlayerCoord()
+    local p = safePlayerCoord()
+    if p == nil then return math.huge end
     local dx = p.x - tile.x
     local dy = p.y - tile.y
     return math.sqrt(dx * dx + dy * dy)
@@ -3150,22 +3467,45 @@ end
 function DX.Walk.waitArrived(tile, tol, timeoutSec)
     tol = tol or 3
     return DX.Wait.forCondition(function()
-        local p = API.PlayerCoord()
+        local p = safePlayerCoord()
+        if p == nil then return false end
         if tile.z ~= nil and p.z ~= tile.z then return false end
         return math.abs(p.x - tile.x) <= tol and math.abs(p.y - tile.y) <= tol
     end, timeoutSec or 15, "arrive at tile", { randomEvents = false, stateChecks = false })
 end
 
----Wait until movement (and optionally animation) finishes. Wraps WaitUntilMovingEnds:
+---Wait until movement finishes using position deltas. ReadPlayerMovin2 can stay
+---latched in this client, so the native movement flag is not enough on its own.
 ---@param ticks number|nil how many 600ms ticks to wait (default 10)
----@param checks number|nil stop early after this many idle checks (default 3)
----@param includeAnim boolean|nil also wait for animations to end
+---@param checks number|nil stop early after this many stable 100ms position samples (default 3)
+---@param includeAnim boolean|nil also wait for animations to end (uses the native combined wait)
 ---@return boolean
 function DX.Walk.waitSettled(ticks, checks, includeAnim)
+    ticks = tonumber(ticks) or 10
+    checks = math.max(1, math.floor(tonumber(checks) or 3))
     if includeAnim then
-        return API.WaitUntilMovingandAnimEnds(ticks or 10, checks or 3)
+        return API.WaitUntilMovingandAnimEnds(ticks, checks)
     end
-    return API.WaitUntilMovingEnds(ticks or 10, checks or 3)
+
+    local deadline = nowWall() + (ticks * 0.6)
+    local stable = 0
+    local lastX, lastY, lastZ
+    while API.Read_LoopyLoop() and nowWall() < deadline do
+        local ok, pos = pcall(API.PlayerCoordfloat)
+        if ok and pos ~= nil then
+            local same = lastX ~= nil
+                and math.abs((pos.x or 0) - lastX) < 0.01
+                and math.abs((pos.y or 0) - lastY) < 0.01
+                and math.abs((pos.z or 0) - lastZ) < 0.01
+            stable = same and (stable + 1) or 0
+            lastX, lastY, lastZ = pos.x or 0, pos.y or 0, pos.z or 0
+            if stable >= checks then return true end
+        else
+            stable = 0
+        end
+        API.RandomSleep2(100, 0, 0)
+    end
+    return false
 end
 
 ---Walk to a tile and wait for arrival.
@@ -3494,10 +3834,22 @@ end
 ----------------------------------------------------------------------------------------------------
 DX.Config = {}
 
-local function configDirFor(level)
-    local src = (debug.getinfo(level, "S") or {}).source or ""
-    if src:sub(1, 1) == "@" then src = src:sub(2) end
-    return src:match("(.*[/\\])") or ""
+local function configDirFor()
+    -- Walk outward until the first non-devexitylib Lua source. Fixed stack
+    -- levels are fragile: direct top-level calls, script functions, and DX.run
+    -- callbacks all have different depths.
+    for level = 2, 10 do
+        local info = debug.getinfo(level, "S")
+        if not info then break end
+        local src = info.source or ""
+        if src:sub(1, 1) == "@" then src = src:sub(2) end
+        -- Skip only the library module itself, not user scripts whose names
+        -- merely contain "devexity".
+        if src ~= "" and not src:lower():match("devexitylib%.lua$") then
+            return src:match("(.*[/\\])") or ""
+        end
+    end
+    return ""
 end
 
 ---Resolve a config path. tag "mythief" -> "<scriptdir>/mythief-<player>.config.json";
@@ -3506,7 +3858,7 @@ end
 ---@return string
 function DX.Config.path(tag)
     if tag:find("[/\\]") then return tag end
-    local dir = configDirFor(3)
+    local dir = configDirFor()
     local player = "default"
     pcall(function() player = API.GetLocalPlayerName() or "default" end)
     return string.format("%s%s-%s.config.json", dir, tag, player)
@@ -3623,19 +3975,7 @@ function DX.Events.pump()
     end
 
     if evHandlers.item then
-        snap.inv = stateInvMap()
-        if snap.inv then
-            snap.invNames = {}
-            local ok, items = pcall(function() return Inventory:GetItems() end)
-            if ok and items then
-                for _, it in pairs(stateToTable(items) or {}) do
-                    local id = it.id or it.item_id
-                    if id and id > 0 and snap.invNames[id] == nil then
-                        snap.invNames[id] = it.name or it.item_name
-                    end
-                end
-            end
-        end
+        snap.inv, snap.invNames = stateInvSnapshot()
     end
 
     if evHandlers.pos then
@@ -3676,7 +4016,7 @@ function DX.Events.pump()
         end
         for id, p in pairs(prev.inv) do
             if snap.inv[id] == nil then
-                evFire("item", { id = id, name = nil, delta = -p, amount = 0 })
+                evFire("item", { id = id, name = prev.invNames and prev.invNames[id] or nil, delta = -p, amount = 0 })
             end
         end
     end
@@ -3946,7 +4286,8 @@ end
 DX.Lodestone = {}
 
 local function lodestoneAt(lode)
-    local playerLoc = API.PlayerCoord()
+    local playerLoc = safePlayerCoord()
+    if playerLoc == nil then return false end
     if lode.loc.z ~= nil and playerLoc.z ~= lode.loc.z then return false end
     local xDiff = math.abs(playerLoc.x - lode.loc.x)
     local yDiff = math.abs(playerLoc.y - lode.loc.y)
@@ -4133,8 +4474,13 @@ function DX.PlayerManager:_determineLocation()
                 loc.coords.y, loc.coords.range or 0, loc.coords.z or pos.z) then
             return loc.name
         end
-        if loc.detector and loc.detector() then
-            return loc.name
+        if loc.detector then
+            local ok, detected = pcall(loc.detector)
+            if not ok then
+                self:debugLog("location detector error: " .. tostring(detected))
+            elseif detected then
+                return loc.name
+            end
         end
     end
     return "UNKNOWN"
@@ -4148,8 +4494,9 @@ end
 ---@param coords table {x, y, range, z?}
 ---@return boolean
 function DX.PlayerManager:isPlayerAtLocation(coords)
-    return API.PInArea(coords.x, coords.range or 0, coords.y,
+    local ok, result = pcall(API.PInArea, coords.x, coords.range or 0, coords.y,
         coords.range or 0, coords.z or self.state.coords.z)
+    return ok and result == true
 end
 
 ---@private
@@ -4185,17 +4532,28 @@ end
 
 ---@private
 function DX.PlayerManager:_updatePlayerState()
-    self.state.health = self:_createStat(API.GetHP_() or 0, API.GetHPMax_() or 0)
-    self.state.prayer = self:_createStat(API.GetPray_() or 0, API.GetPrayMax_() or 0)
-    local adren = API.VB_FindPSettinOrder(PM_ADRENALINE_VB)
-    self.state.adrenaline = (adren and adren.state) and adren.state / 10 or 0
-    local pos = API.PlayerCoord()
-    self.state.coords = { x = pos.x, y = pos.y, z = pos.z }
+    local function numberRead(fn, fallback)
+        if type(fn) ~= "function" then return fallback end
+        local ok, value = pcall(fn)
+        return (ok and type(value) == "number") and value or fallback
+    end
+    local function boolRead(fn, fallback)
+        if type(fn) ~= "function" then return fallback end
+        local ok, value = pcall(fn)
+        if not ok then return fallback end
+        return value and true or false
+    end
+    self.state.health = self:_createStat(numberRead(API.GetHP_, 0), numberRead(API.GetHPMax_, 0))
+    self.state.prayer = self:_createStat(numberRead(API.GetPray_, 0), numberRead(API.GetPrayMax_, 0))
+    self.state.adrenaline = (DX.Vars.stateInOrder(PM_ADRENALINE_VB) or 0) / 10
+    local okPos, pos = pcall(API.PlayerCoord)
+    if not okPos or pos == nil then pos = self.state.coords end
+    self.state.coords = { x = pos.x or 0, y = pos.y or 0, z = pos.z or 0 }
     self.state.location = self:_determineLocation()
     self.state.orientation = self:_determineOrientation()
-    self.state.animation = API.ReadPlayerAnim() or -1
-    self.state.moving = API.ReadPlayerMovin2() or false
-    self.state.inCombat = API.GetInCombBit() or false
+    self.state.animation = numberRead(API.ReadPlayerAnim, -1)
+    self.state.moving = boolRead(API.ReadPlayerMovin2, false)
+    self.state.inCombat = boolRead(API.GetInCombBit, false)
 end
 
 --#endregion
@@ -4294,17 +4652,27 @@ end
 ---@param buffId number
 ---@return table {found: boolean, remaining: number}
 function DX.PlayerManager:getBuff(buffId)
-    local buff = API.Buffbar_GetIDstatus(buffId, false)
-    local found = buff ~= nil and buff.found or false
-    return { found = found, remaining = (found and API.Bbar_ConvToSeconds(buff)) or 0 }
+    local ok, buff = pcall(API.Buffbar_GetIDstatus, buffId, false)
+    local found = ok and buff ~= nil and buff.found or false
+    local remaining = 0
+    if found then
+        local okSec, seconds = pcall(API.Bbar_ConvToSeconds, buff)
+        remaining = (okSec and tonumber(seconds)) or 0
+    end
+    return { found = found, remaining = remaining }
 end
 
 ---@param debuffId number
 ---@return table {found: boolean, remaining: number}
 function DX.PlayerManager:getDebuff(debuffId)
-    local debuff = API.DeBuffbar_GetIDstatus(debuffId, false)
-    local found = debuff ~= nil and debuff.found or false
-    return { found = found, remaining = (found and API.Bbar_ConvToSeconds(debuff)) or 0 }
+    local ok, debuff = pcall(API.DeBuffbar_GetIDstatus, debuffId, false)
+    local found = ok and debuff ~= nil and debuff.found or false
+    local remaining = 0
+    if found then
+        local okSec, seconds = pcall(API.Bbar_ConvToSeconds, debuff)
+        remaining = (okSec and tonumber(seconds)) or 0
+    end
+    return { found = found, remaining = remaining }
 end
 
 --#endregion
@@ -4451,7 +4819,9 @@ function DX.PlayerManager:manageBuffs(buffs)
     for _, buff in pairs(buffs) do
         local allowApply = true
         if type(buff.canApply) == "function" then
-            allowApply = buff.canApply(self)
+            local okApply, result = pcall(buff.canApply, self)
+            allowApply = okApply and result and true or false
+            if not okApply then API.logError("[PM] buff canApply failed: " .. tostring(result)) end
         elseif type(buff.canApply) == "boolean" then
             allowApply = buff.canApply
         end
@@ -4473,7 +4843,10 @@ function DX.PlayerManager:manageBuffs(buffs)
                 canApply = buff.canApply, untoggleBelow = buff.untoggleBelow,
             })
         elseif canExecute and allowApply then
-            if buff.execute() then
+            local okExec, executed = pcall(buff.execute)
+            if not okExec then
+                API.logError("[PM] buff execute failed: " .. tostring(executed))
+            elseif executed then
                 self.timestamp.buff = tick
                 canExecute = false
             end
@@ -4492,7 +4865,9 @@ function DX.PlayerManager:_untoggleBuffs()
     for _, toggleBuff in ipairs(self.buffs.toggle) do
         local shouldBeOn = true
         if type(toggleBuff.canApply) == "function" then
-            shouldBeOn = toggleBuff.canApply(self)
+            local okApply, result = pcall(toggleBuff.canApply, self)
+            shouldBeOn = okApply and result and true or false
+            if not okApply then API.logError("[PM] toggle-buff canApply failed: " .. tostring(result)) end
         elseif type(toggleBuff.canApply) == "boolean" then
             shouldBeOn = toggleBuff.canApply
         end
@@ -4502,7 +4877,10 @@ function DX.PlayerManager:_untoggleBuffs()
             local active = activeBuff.found
                 and activeBuff.remaining > (toggleBuff.untoggleBelow or 0)
             if active and canExecute then
-                if toggleBuff.execute() then
+                local okExec, executed = pcall(toggleBuff.execute)
+                if not okExec then
+                    API.logError("[PM] toggle-buff execute failed: " .. tostring(executed))
+                elseif executed then
                     self.timestamp.buff = tick
                     canExecute = false
                 end
@@ -4545,8 +4923,9 @@ end
 
 ---@private
 function DX.PlayerManager:_canUseAbility(abilityName)
-    local abs = API.GetABs_names({ abilityName })
-    local ab = abs and abs[1]
+    local ok, abs = pcall(API.GetABs_names, { abilityName })
+    abs = ok and stateToTable(abs) or nil
+    local ab = type(abs) == "table" and abs[1] or nil
     return ab ~= nil and ab.enabled and (ab.cooldown_timer or 0) <= 1
 end
 
@@ -4639,7 +5018,7 @@ end
 
 function DX.PlayerManager:activeBuffsTracking()
     local metrics = { { "- Active Buffs:", "" } }
-    local activeBuffs = API.Buffbar_GetAllIDs(false) or {}
+    local activeBuffs = buffbarArray(false) or {}
     if #activeBuffs < 1 then
         table.insert(metrics, { "-- No buffs found", "" })
     else
@@ -4960,7 +5339,7 @@ local function GetNearestBank()
         table.insert(BankNames, bank.Name)
     end
     
-    local AllBanks = API.GetAllObjArrayInteract_str(BankNames, 50, {0, 1, 12})
+    local AllBanks = objectArray(API.GetAllObjArrayInteract_str, BankNames, 50, {0, 1, 12})
     
     if not AllBanks or #AllBanks == 0 then
         return false
@@ -4999,7 +5378,7 @@ end
 -- Check if Bank interface is open.
 ---@return boolean
 function BANK:IsOpen()
-    if API.VB_FindPSettinOrder(2874, 0).state == 24 then
+    if (DX.Vars.stateInOrder(2874) or 0) == 24 then
         print("[BANK] Bank interface open.")
         return true
     else
@@ -5079,8 +5458,8 @@ end
 -- Check if PIN interface is open.
 ---@return boolean
 function BANK:IsPINOpen()
-    local pin = API.ScanForInterfaceTest2Get(true, self.Interfaces.PIN)
-    if #pin > 0 then
+    local pin = scanInterface(true, self.Interfaces.PIN)
+    if type(pin) == "table" and #pin > 0 then
         print("[BANK] Bank PIN interface open.")
         return true
     else
@@ -5114,7 +5493,7 @@ function BANK:EnterPIN(digit1, digit2, digit3, digit4)
         end
     end  
     
-    print("[BANK] Entering PIN: " .. digit1 .. digit2 .. digit3 .. digit4)
+    print("[BANK] Entering PIN (digits hidden).")
     for i, digit in ipairs(digits) do
         if i <= 3 then
             local interface_id = digit * 5 + 10
@@ -5123,7 +5502,7 @@ function BANK:EnterPIN(digit1, digit2, digit3, digit4)
             local interface_id = digit + 5
             API.DoAction_Interface(0xffffffff,0xffffffff,0,13,interface_id,-1,API.OFF_ACT_GeneralInterface_Choose_option)
         end
-        print("[BANK] Entered digit " .. i .. ": " .. digit)
+        print("[BANK] Entered PIN digit " .. i)
         API.RandomSleep2(1000, 1000, 1000)
     end
 
@@ -5135,7 +5514,11 @@ end
 -- Get the total number of spaces in the bank.
 ---@return number
 function BANK:GetTotalSpaces()
-    local TotalSpace = API.ScanForInterfaceTest2Get(false, self.Interfaces.BankSpaces[2])
+    local TotalSpace = scanInterface(false, self.Interfaces.BankSpaces[2])
+    if type(TotalSpace) ~= "table" or type(TotalSpace[1]) ~= "table" or type(TotalSpace[1].textids) ~= "string" then
+        print("[BANK] Error: bank total-space text unavailable.")
+        return 0
+    end
     local CleanText = string.gsub(TotalSpace[1].textids, ",", "")
     local SpaceCount = tonumber(CleanText)
     
@@ -5151,7 +5534,11 @@ end
 -- Get the total number of items in the bank.
 ---@return number
 function BANK:GetUsedSpaces()
-    local TotalItems = API.ScanForInterfaceTest2Get(false, self.Interfaces.BankSpaces[1])    
+    local TotalItems = scanInterface(false, self.Interfaces.BankSpaces[1])
+    if type(TotalItems) ~= "table" or type(TotalItems[1]) ~= "table" or type(TotalItems[1].textids) ~= "string" then
+        print("[BANK] Error: bank used-space text unavailable.")
+        return 0
+    end
     local CleanText = string.gsub(TotalItems[1].textids, ",", "")
     local ItemCount = tonumber(CleanText)
     
@@ -5183,7 +5570,7 @@ function BANK:IsEquipped(ItemID)
         print("[BANK] Error: Expected a number, got "..tostring(ItemID).." ("..type(ItemID)..")")
         return false
     end
-    local Items = API.Container_Get_all(94)
+    local Items = containerArray(94)
     local FoundItem = false
 
     if not Items or #Items == 0 then
@@ -5192,7 +5579,7 @@ function BANK:IsEquipped(ItemID)
     end
 
     for _, item in ipairs(Items) do
-        if item.item_id and item.item_id == ItemID and item.item_stack > 0 then
+        if item.item_id and item.item_id == ItemID and (tonumber(item.item_stack) or 0) > 0 then
             FoundItem = true
         end
     end
@@ -5230,7 +5617,7 @@ function BANK:Contains(ItemID)
         return false
     end
     
-    local Items = API.Container_Get_all(95)
+    local Items = containerArray(95)
     local foundItems = {}
     
     if not Items or #Items == 0 then
@@ -5243,7 +5630,7 @@ function BANK:Contains(ItemID)
     end
     
     for _, item in ipairs(Items) do
-        if item.item_id and item.item_stack > 0 and foundItems[item.item_id] ~= nil then
+        if item.item_id and (tonumber(item.item_stack) or 0) > 0 and foundItems[item.item_id] ~= nil then
             foundItems[item.item_id] = true
         end
     end
@@ -5291,7 +5678,7 @@ function BANK:ContainsAny(ItemID)
         return false
     end
     
-    local Items = API.Container_Get_all(95)
+    local Items = containerArray(95)
     
     if not Items or #Items == 0 then
         print("[BANK] Could not read bank items or there are none.")
@@ -5299,7 +5686,7 @@ function BANK:ContainsAny(ItemID)
     end
 
     for _, item in ipairs(Items) do
-        if item.item_id and item.item_stack > 0 then
+        if item.item_id and (tonumber(item.item_stack) or 0) > 0 then
             for _, id in ipairs(itemIds) do
                 if item.item_id == id then
                     print("[BANK] Item ID: "..id.." found in BANK.")
@@ -5322,12 +5709,12 @@ function BANK:GetItemAmount(ItemID)
         return false
     end
     
-    local Items = API.Container_Get_all(95)
+    local Items = containerArray(95)
     local amount = 0
 
     for _, item in ipairs(Items) do
-        if item.item_id and item.item_stack > 0 and item.item_id == ItemID then
-            amount = amount + item.item_stack
+        if item.item_id and (tonumber(item.item_stack) or 0) > 0 and item.item_id == ItemID then
+            amount = amount + (tonumber(item.item_stack) or 0)
             print("[BANK] Found stack of " .. item.item_stack .. " (total: " .. amount .. ")")
         end
     end
@@ -5365,7 +5752,7 @@ function BANK:InventoryContains(ItemID)
         return false
     end
     
-    local Items = API.Container_Get_all(93)
+    local Items = containerArray(93)
     local foundItems = {}
     
     if not Items or #Items == 0 then
@@ -5378,7 +5765,7 @@ function BANK:InventoryContains(ItemID)
     end
 
     for _, item in ipairs(Items) do
-        if item.item_id and item.item_stack > 0 and foundItems[item.item_id] ~= nil then
+        if item.item_id and (tonumber(item.item_stack) or 0) > 0 and foundItems[item.item_id] ~= nil then
             foundItems[item.item_id] = true
         end
     end
@@ -5409,12 +5796,12 @@ function BANK:InventoryGetItemAmount(ItemID)
         return false
     end
     
-    local Items = API.Container_Get_all(93)
+    local Items = containerArray(93)
     local amount = 0
 
     for _, item in ipairs(Items) do
-        if item.item_id and item.item_stack > 0 and item.item_id == ItemID then
-            amount = amount + item.item_stack
+        if item.item_id and (tonumber(item.item_stack) or 0) > 0 and item.item_id == ItemID then
+            amount = amount + (tonumber(item.item_stack) or 0)
             print("[BANK] Found stack of " .. item.item_stack .. " (total: " .. amount .. ")")
         end
     end
@@ -5452,7 +5839,7 @@ function BANK:InventoryContainsAny(ItemID)
         return false
     end
     
-    local Items = API.Container_Get_all(93)
+    local Items = containerArray(93)
     
     if not Items or #Items == 0 then
         print("[BANK] Could not read inventory items or there are none.")
@@ -5460,7 +5847,7 @@ function BANK:InventoryContainsAny(ItemID)
     end
 
     for _, item in ipairs(Items) do
-        if item.item_id and item.item_stack > 0 then
+        if item.item_id and (tonumber(item.item_stack) or 0) > 0 then
             for _, id in ipairs(itemIds) do
                 if item.item_id == id then
                     print("[BANK] Item ID: "..id.." found in inventory.")
@@ -5498,7 +5885,7 @@ function BANK:EquipmentContains(ItemID)
         return false
     end
     
-    local Items = API.Container_Get_all(94)
+    local Items = containerArray(94)
     local foundItems = {}
     
     if not Items or #Items == 0 then
@@ -5511,7 +5898,7 @@ function BANK:EquipmentContains(ItemID)
     end
     
     for _, item in ipairs(Items) do
-        if item.item_id and item.item_stack > 0 and foundItems[item.item_id] ~= nil then
+        if item.item_id and (tonumber(item.item_stack) or 0) > 0 and foundItems[item.item_id] ~= nil then
             foundItems[item.item_id] = true
         end
     end
@@ -5557,7 +5944,7 @@ function BANK:EquipmentContainsAny(ItemID)
         return false
     end
     
-    local Items = API.Container_Get_all(94)
+    local Items = containerArray(94)
     
     if not Items or #Items == 0 then
         print("[BANK] Could not read equipment items or there are none.")
@@ -5565,7 +5952,7 @@ function BANK:EquipmentContainsAny(ItemID)
     end
     
     for _, item in ipairs(Items) do
-        if item.item_id and item.item_stack > 0 then
+        if item.item_id and (tonumber(item.item_stack) or 0) > 0 then
             for _, id in ipairs(itemIds) do
                 if item.item_id == id then
                     print("[BANK] Item ID: "..id.." found in equipment.")
@@ -5588,12 +5975,12 @@ function BANK:EquipmentGetItemAmount(ItemID)
         return false
     end
     
-    local Items = API.Container_Get_all(94)
+    local Items = containerArray(94)
     local amount = 0
 
     for _, item in ipairs(Items) do
-        if item.item_id and item.item_stack > 0 and item.item_id == ItemID then
-            amount = amount + item.item_stack
+        if item.item_id and (tonumber(item.item_stack) or 0) > 0 and item.item_id == ItemID then
+            amount = amount + (tonumber(item.item_stack) or 0)
             print("[BANK] Found stack of " .. item.item_stack .. " (total: " .. amount .. ")")
         end
     end
@@ -5610,7 +5997,7 @@ end
 -- Get the player tab opened in the bank(Inventory, Equipment or Beast of burden).
 ---@return number|boolean
 function BANK:GetOpenedTab()
-    local VB = API.VB_FindPSettinOrder(6680).state & 0x3
+    local VB = (DX.Vars.stateInOrder(6680) or 0) & 0x3
     if VB == 0 then
         print("[BANK] Inventory tab is opened.")
         return 1
@@ -5690,7 +6077,7 @@ end
 -- Get transfer or preset tab. 0 = transfer and 1 = preset.
 ---@return number|boolean
 function BANK:GetTransferTab()
-    local VB = API.VB_FindPSettinOrder(6680).state >> 12
+    local VB = (DX.Vars.stateInOrder(6680) or 0) >> 12
     if VB == 0 then
         print("[BANK] Bank is showing transfer.")
         return 0
@@ -5740,7 +6127,7 @@ end
 -- Retrieves the currently selected quantity option from the interface.
 ---@return number|string|boolean
 function BANK:GetQuantitySelected()
-    local VB = API.VB_FindPSettinOrder(8958).state & 0x7
+    local VB = (DX.Vars.stateInOrder(8958) or 0) & 0x7
 
     if VB == 2 then
         print("[BANK] Current quantity selected: 1")
@@ -5752,7 +6139,7 @@ function BANK:GetQuantitySelected()
         print("[BANK] Current quantity selected: 10")
         return 10
     elseif VB == 5 then
-        local XValue = API.VB_FindPSettinOrder(111).state
+        local XValue = DX.Vars.stateInOrder(111) or 0
         print("[BANK] Current quantity selected: X (Custom Value: " .. tostring(XValue) .. ")")
         return "X"
     elseif VB == 7 then
@@ -5864,7 +6251,7 @@ end
 -- Retrieves the currently X quantity value from the VB.
 ---@return number
 function BANK:GetXQuantity()
-    local XValue = API.VB_FindPSettinOrder(111).state
+    local XValue = DX.Vars.stateInOrder(111) or 0
     print("[BANK] X value: "..tostring(XValue))
     return XValue
 end
@@ -5910,7 +6297,7 @@ end
 -- Checks if bank is set to note mode.
 ---@return boolean
 function BANK:IsNoteModeEnabled()
-    local VB = API.VB_FindPSettinOrder(160).state
+    local VB = DX.Vars.stateInOrder(160) or 0
 
     if VB == 0 then
         print("[BANK] Withdraw as note is disabled.")
@@ -5973,7 +6360,7 @@ end
 -- Get preset page. Page 1 = (1 -> 9), page 2 = (10 -> 18).
 ---@return number|boolean
 function BANK:GetPresetPage()
-    local VB = API.VB_FindPSettinOrder(9932).state >> 15
+    local VB = (DX.Vars.stateInOrder(9932) or 0) >> 15
     if VB == 0 then
         print("[BANK] Bank is showing page 1, presets 1 to 9.")
         return 1
@@ -6149,7 +6536,7 @@ end
 ---@return boolean
 function BANK:Withdraw(ItemID)
     BANK:OpenTab(1)
-    local Items = API.Container_Get_all(95)
+    local Items = containerArray(95)
     local success = true
     
     -- Handle single item case
@@ -6201,7 +6588,7 @@ function BANK:Withdraw1(ItemID)
     
     -- Handle single item case
     if type(ItemID) == "number" then
-        local Items = API.Container_Get_all(95)
+        local Items = containerArray(95)
         local ItemIDHex = string.format("0x%X", ItemID)
         
         if not BANK:Contains(ItemID) then
@@ -6268,7 +6655,7 @@ function BANK:Withdraw5(ItemID)
     
     -- Handle single item case
     if type(ItemID) == "number" then
-        local Items = API.Container_Get_all(95)
+        local Items = containerArray(95)
         local ItemIDHex = string.format("0x%X", ItemID)
         
         if not BANK:Contains(ItemID) then
@@ -6335,7 +6722,7 @@ function BANK:Withdraw10(ItemID)
     
     -- Handle single item case
     if type(ItemID) == "number" then
-        local Items = API.Container_Get_all(95)
+        local Items = containerArray(95)
         local ItemIDHex = string.format("0x%X", ItemID)
         
         if not BANK:Contains(ItemID) then
@@ -6402,7 +6789,7 @@ function BANK:WithdrawX(ItemID)
     
     -- Handle single item case
     if type(ItemID) == "number" then
-        local Items = API.Container_Get_all(95)
+        local Items = containerArray(95)
         local ItemIDHex = string.format("0x%X", ItemID)
         
         if not BANK:Contains(ItemID) then
@@ -6469,7 +6856,7 @@ function BANK:WithdrawAll(ItemID)
     
     -- Handle single item case
     if type(ItemID) == "number" then
-        local Items = API.Container_Get_all(95)
+        local Items = containerArray(95)
         local ItemIDHex = string.format("0x%X", ItemID)
         
         if not BANK:Contains(ItemID) then
@@ -6538,7 +6925,7 @@ end
 ---@return boolean
 function BANK:Deposit(ItemID)
     BANK:OpenTab(1)
-    local Items = API.Container_Get_all(93)
+    local Items = containerArray(93)
     local success = true
     
     -- Handle single item case
@@ -6590,7 +6977,7 @@ function BANK:Deposit1(ItemID)
     
     -- Handle single item case
     if type(ItemID) == "number" then
-        local Items = API.Container_Get_all(93)
+        local Items = containerArray(93)
         local ItemIDHex = string.format("0x%X", ItemID)
         
         if not BANK:InventoryContains(ItemID) then
@@ -6657,7 +7044,7 @@ function BANK:Deposit5(ItemID)
     
     -- Handle single item case
     if type(ItemID) == "number" then
-        local Items = API.Container_Get_all(93)
+        local Items = containerArray(93)
         local ItemIDHex = string.format("0x%X", ItemID)
         
         if not BANK:InventoryContains(ItemID) then
@@ -6724,7 +7111,7 @@ function BANK:Deposit10(ItemID)
     
     -- Handle single item case
     if type(ItemID) == "number" then
-        local Items = API.Container_Get_all(93)
+        local Items = containerArray(93)
         local ItemIDHex = string.format("0x%X", ItemID)
         
         if not BANK:InventoryContains(ItemID) then
@@ -6791,7 +7178,7 @@ function BANK:DepositX(ItemID)
     
     -- Handle single item case
     if type(ItemID) == "number" then
-        local Items = API.Container_Get_all(93)
+        local Items = containerArray(93)
         local ItemIDHex = string.format("0x%X", ItemID)
         
         if not BANK:InventoryContains(ItemID) then
@@ -6858,7 +7245,7 @@ function BANK:DepositAll(ItemID)
     
     -- Handle single item case
     if type(ItemID) == "number" then
-        local Items = API.Container_Get_all(93)
+        local Items = containerArray(93)
         local ItemIDHex = string.format("0x%X", ItemID)
         
         if not BANK:InventoryContains(ItemID) then
@@ -6930,7 +7317,7 @@ function BANK:WoodBoxDepositLogs()
         return false
     end
     
-    local Items = API.Container_Get_all(93)
+    local Items = containerArray(93)
     if not Items or #Items == 0 then
         print("[BANK] Could not read inventory items or inventory is empty.")
         return false
@@ -6941,7 +7328,7 @@ function BANK:WoodBoxDepositLogs()
     
     -- Find all wood boxes in inventory
     for _, item in ipairs(Items) do
-        if item.item_id and item.item_stack > 0 then
+        if item.item_id and (tonumber(item.item_stack) or 0) > 0 then
             for _, woodBoxId in ipairs(self.Items.WoodBoxes) do
                 if item.item_id == woodBoxId then
                     table.insert(woodBoxesFound, {
@@ -6949,7 +7336,7 @@ function BANK:WoodBoxDepositLogs()
                         slot = item.item_slot,
                         stack = item.item_stack
                     })
-                    print("[BANK] Found wood box ID: " .. item.item_id .. " in slot " .. item.item_slot)
+                    print("[BANK] Found wood box ID: " .. item.item_id .. " in slot " .. tostring(item.item_slot))
                     break
                 end
             end
@@ -6994,7 +7381,7 @@ function BANK:WoodBoxDepositWoodSpirits()
         return false
     end
     
-    local Items = API.Container_Get_all(93)
+    local Items = containerArray(93)
     if not Items or #Items == 0 then
         print("[BANK] Could not read inventory items or inventory is empty.")
         return false
@@ -7005,7 +7392,7 @@ function BANK:WoodBoxDepositWoodSpirits()
     
     -- Find all wood boxes in inventory
     for _, item in ipairs(Items) do
-        if item.item_id and item.item_stack > 0 then
+        if item.item_id and (tonumber(item.item_stack) or 0) > 0 then
             -- Check if this item ID is in our wood boxes table
             for _, woodBoxId in ipairs(self.Items.WoodBoxes) do
                 if item.item_id == woodBoxId then
@@ -7014,7 +7401,7 @@ function BANK:WoodBoxDepositWoodSpirits()
                         slot = item.item_slot,
                         stack = item.item_stack
                     })
-                    print("[BANK] Found wood box ID: " .. item.item_id .. " in slot " .. item.item_slot)
+                    print("[BANK] Found wood box ID: " .. item.item_id .. " in slot " .. tostring(item.item_slot))
                     break
                 end
             end
@@ -7059,7 +7446,7 @@ function BANK:OreBoxDepositOres()
         return false
     end
     
-    local Items = API.Container_Get_all(93)
+    local Items = containerArray(93)
     if not Items or #Items == 0 then
         print("[BANK] Could not read inventory items or inventory is empty.")
         return false
@@ -7070,7 +7457,7 @@ function BANK:OreBoxDepositOres()
     
     -- Find all ore boxes in inventory
     for _, item in ipairs(Items) do
-        if item.item_id and item.item_stack > 0 then
+        if item.item_id and (tonumber(item.item_stack) or 0) > 0 then
             -- Check if this item ID is in our ore boxes table
             for _, oreBoxId in ipairs(self.Items.OreBoxes) do
                 if item.item_id == oreBoxId then
@@ -7079,7 +7466,7 @@ function BANK:OreBoxDepositOres()
                         slot = item.item_slot,
                         stack = item.item_stack
                     })
-                    print("[BANK] Found ore box ID: " .. item.item_id .. " in slot " .. item.item_slot)
+                    print("[BANK] Found ore box ID: " .. item.item_id .. " in slot " .. tostring(item.item_slot))
                     break
                 end
             end
@@ -7124,7 +7511,7 @@ function BANK:OreBoxDepositStoneSpirits()
         return false
     end
     
-    local Items = API.Container_Get_all(93)
+    local Items = containerArray(93)
     if not Items or #Items == 0 then
         print("[BANK] Could not read inventory items or inventory is empty.")
         return false
@@ -7135,7 +7522,7 @@ function BANK:OreBoxDepositStoneSpirits()
     
     -- Find all ore boxes in inventory
     for _, item in ipairs(Items) do
-        if item.item_id and item.item_stack > 0 then
+        if item.item_id and (tonumber(item.item_stack) or 0) > 0 then
             -- Check if this item ID is in our ore boxes table
             for _, oreBoxId in ipairs(self.Items.OreBoxes) do
                 if item.item_id == oreBoxId then
@@ -7144,7 +7531,7 @@ function BANK:OreBoxDepositStoneSpirits()
                         slot = item.item_slot,
                         stack = item.item_stack
                     })
-                    print("[BANK] Found ore box ID: " .. item.item_id .. " in slot " .. item.item_slot)
+                    print("[BANK] Found ore box ID: " .. item.item_id .. " in slot " .. tostring(item.item_slot))
                     break
                 end
             end
@@ -7189,7 +7576,7 @@ function BANK:SoilBoxDepositSoil()
         return false
     end
     
-    local Items = API.Container_Get_all(93)
+    local Items = containerArray(93)
     if not Items or #Items == 0 then
         print("[BANK] Could not read inventory items or inventory is empty.")
         return false
@@ -7199,7 +7586,7 @@ function BANK:SoilBoxDepositSoil()
 
     -- Find the soil box in inventory
     for _, item in ipairs(Items) do
-        if item.item_id and item.item_id == soilBoxId and item.item_stack > 0 then
+        if item.item_id and item.item_id == soilBoxId and (tonumber(item.item_stack) or 0) > 0 then
             API.DoAction_Interface(0xffffffff, 0xc182, 9, 517, 15, item.item_slot, API.OFF_ACT_GeneralInterface_route2)
             
             print("[BANK] Deposited soil from soil box")
@@ -7215,7 +7602,7 @@ end
 ---@param ItemID number
 ---@return boolean
 function BANK:Equip(ItemID)
-    local Items = API.Container_Get_all(95)
+    local Items = containerArray(95)
     BANK:OpenTab(3)
 
     local ItemIDHex = string.format("0x%X", ItemID)
@@ -7247,7 +7634,7 @@ end
 ---@return boolean
 function BANK:WithdrawToBoB(ItemID)
     BANK:OpenTab(2)
-    local Items = API.Container_Get_all(95)
+    local Items = containerArray(95)
     local success = true
     
     -- Handle single item case
@@ -7301,7 +7688,7 @@ end
 function BANK:DepositBoxIsOpen()
     -- 2874 lives in the client-var table (VC); VB_FindPSettinOrder reads the
     -- player table and never sees it. VB_FindPSett falls back VP -> VC.
-    if API.VB_FindPSett(2874).state == 69 then
+    if (DX.Vars.state(2874) or 0) == 69 then
         print("[BANK] Deposit box interface open.")
         return true
     else
@@ -7340,8 +7727,8 @@ end
 function BANK:DepositBoxContains(ItemID)
     local FoundItem = false
     for i = 1, 28 do
-        local slot = API.ScanForInterfaceTest2Get(false, self.Interfaces.DepositBoxSlots[i])[1]
-        if slot.itemid1 and slot.itemid1 == ItemID then
+        local slot = scanInterface(false, self.Interfaces.DepositBoxSlots[i])[1]
+        if slot and slot.itemid1 and slot.itemid1 == ItemID then
             FoundItem = true
         end
     end
@@ -7360,8 +7747,8 @@ end
 ---@return number|boolean
 function BANK:DepositBoxGetSlot(ItemID)
     for i = 1, 28 do
-        local slot = API.ScanForInterfaceTest2Get(false, self.Interfaces.DepositBoxSlots[i])[1]
-        if slot.itemid1 and slot.itemid1 == ItemID then
+        local slot = scanInterface(false, self.Interfaces.DepositBoxSlots[i])[1]
+        if slot and slot.itemid1 and slot.itemid1 == ItemID then
             print("[BANK] Item ID: "..ItemID.." found in slot: "..(i)..".")
             return i - 1
         end
@@ -7552,7 +7939,7 @@ end
 -- Check if Collect interface is open.
 ---@return boolean
 function BANK:ColletionBoxIsOpen()
-    if API.VB_FindPSettinOrder(2874, 0).state == 18 then
+    if (DX.Vars.stateInOrder(2874) or 0) == 18 then
         print("[BANK] Collect interface open.")
         return true
     else
@@ -7609,8 +7996,8 @@ function BANK:ColletionBoxHasItems()
     local FoundItem = false
 
     for i = 1, 16 do
-        local slot = API.ScanForInterfaceTest2Get(false, self.Interfaces.CollectionBoxSlots[i])[1]
-        if slot.itemid1 and slot.itemid1 ~= -1 then
+        local slot = scanInterface(false, self.Interfaces.CollectionBoxSlots[i])[1]
+        if slot and slot.itemid1 and slot.itemid1 ~= -1 then
             FoundItem = true
         end
     end
@@ -7631,8 +8018,8 @@ function BANK:ColletionBoxContains(itemID)
     local FoundItem = false
 
     for i = 1, 16 do
-        local slot = API.ScanForInterfaceTest2Get(false, self.Interfaces.CollectionBoxSlots[i])[1]
-        if slot.itemid1 and slot.itemid1 == itemID then
+        local slot = scanInterface(false, self.Interfaces.CollectionBoxSlots[i])[1]
+        if slot and slot.itemid1 and slot.itemid1 == itemID then
             FoundItem = true
         end
     end
@@ -7681,7 +8068,7 @@ end
 -- Check if preset settings interface is open.
 ---@return boolean
 function BANK:PresetSettingsIsOpen()
-    local VB = API.VB_FindPSettinOrder(6680).state >> 20
+    local VB = (DX.Vars.stateInOrder(6680) or 0) >> 20
 
     if VB == 0 then
         print("[BANK] Preset settings interface is not open.")
@@ -7740,7 +8127,7 @@ function BANK:PresetSettingsGetSelectedPreset()
         return false
     end
 
-    local VB = API.VB_FindPSettinOrder(9932).state
+    local VB = DX.Vars.stateInOrder(9932) or 0
     print("[BANK] Selected preset: "..VB)
     return tonumber(VB)
 end
@@ -7776,7 +8163,7 @@ function BANK:PresetSettingsGetInventory()
     local inventory = {}
 
     for i = 1, 28 do
-        local slot = API.ScanForInterfaceTest2Get(false, self.Interfaces.PresetSettings.Inventory[i])[1]
+        local slot = scanInterface(false, self.Interfaces.PresetSettings.Inventory[i])[1]
         if slot and slot.itemid1 then
             table.insert(inventory, { index = i, itemid1 = slot.itemid1, textitem = slot.textitem })
         end
@@ -7795,7 +8182,7 @@ function BANK:PresetSettingsGetEquipment()
     local equipment = {}
 
     for i = 1, 13 do
-        local slot = API.ScanForInterfaceTest2Get(false, self.Interfaces.PresetSettings.Equipment[i])[1]
+        local slot = scanInterface(false, self.Interfaces.PresetSettings.Equipment[i])[1]
         if slot and slot.itemid1 then
             table.insert(equipment, { index = i, itemid1 = slot.itemid1, textitem = slot.textitem })
         end
@@ -7818,7 +8205,7 @@ function BANK:PresetSettingsGetCheckBox(option)
     end
 
     if option == "Inventory" then
-        local VB = (tonumber(API.VB_FindPSettinOrder(4338).state) >> 22) & 1
+        local VB = ((DX.Vars.stateInOrder(4338) or 0) >> 22) & 1
         if VB == 0 then
             print("[BANK] Inventory CheckBox Enabled.")
             return true
@@ -7830,7 +8217,7 @@ function BANK:PresetSettingsGetCheckBox(option)
             return nil
         end
     elseif option == "Equipment" then
-        local VB = (tonumber(API.VB_FindPSettinOrder(4338).state) >> 23) & 1
+        local VB = ((DX.Vars.stateInOrder(4338) or 0) >> 23) & 1
         if VB == 0 then
             print("[BANK] Equipment CheckBox Enabled.")
             return true
@@ -7842,7 +8229,7 @@ function BANK:PresetSettingsGetCheckBox(option)
             return nil
         end        
     elseif option == "Summon" then
-        local VB = (tonumber(API.VB_FindPSettinOrder(4915).state)) & 1
+        local VB = (DX.Vars.stateInOrder(4915) or 0) & 1
         if VB == 0 then
             print("[BANK] Summon CheckBox Disabled.")
             return false
@@ -7984,6 +8371,134 @@ function BANK:PresetSettingsPrintData(data)
     return true
 end
 
+-- Prefer the client's maintained native classes where they overlap the
+-- vendored toolbox. The legacy implementations scan containers/interfaces
+-- whose in-client struct layouts are not stable across client updates. Those
+-- implementations remain as fallbacks when a native method is unavailable.
+do
+    local function classCall(cls, method, ...)
+        if cls == nil then return nil end
+        local ok, fn = pcall(function() return cls[method] end)
+        if not ok or type(fn) ~= "function" then return nil end
+        local okc, result = pcall(fn, cls, ...)
+        if okc then return result end
+        return nil
+    end
+
+    local NativeBank = rawget(_G, "Bank")
+    for _, method in ipairs({
+        "IsOpen", "EnterPIN", "Contains", "ContainsAny", "GetItemAmount",
+        "IsNoteModeEnabled", "SetNoteMode",
+        "Withdraw", "WithdrawAll", "WithdrawToBoB", "WithdrawAllToBoB",
+        "Deposit", "DepositAll", "DepositInventory", "DepositEquipment",
+        "DepositSummon", "DepositMoneyPouch", "Equip", "EquipAll",
+        "SavePreset", "LoadPreset", "SaveSummonPreset", "LoadSummonPreset",
+        "WoodBoxDepositLogs", "WoodBoxDepositWoodSpirits",
+        "OreBoxDepositOres", "OreBoxDepositStoneSpirits", "SoilBoxDepositSoil",
+        "DepositBoxIsOpen", "DepositBoxDepositInventory", "DepositBoxDepositEquipment",
+        "DepositBoxDepositSummon", "DepositBoxDepositMoneyPouch",
+        "DepositBoxDeposit", "DepositBoxDepositAll",
+        "CollectionBoxIsOpen", "CollectionBoxHasItems", "CollectionBoxContains",
+        "CollectionBoxCollectToInventory", "CollectionBoxCollectToBank",
+    }) do
+        local original = BANK[method]
+        BANK[method] = function(self, ...)
+            local result = classCall(NativeBank, method, ...)
+            if type(result) == "boolean" or type(result) == "number" then return result end
+            if type(original) == "function" then return original(self, ...) end
+            return false
+        end
+    end
+
+    -- Upstream exposed most collection-box methods with the "Colletion" typo.
+    -- Map those compatibility names to the correctly spelled native methods.
+    for alias, nativeMethod in pairs({
+        ColletionBoxIsOpen = "CollectionBoxIsOpen",
+        ColletionBoxHasItems = "CollectionBoxHasItems",
+        ColletionBoxContains = "CollectionBoxContains",
+        ColletionBoxCollectToInventory = "CollectionBoxCollectToInventory",
+        ColletionBoxCollectToBank = "CollectionBoxCollectToBank",
+    }) do
+        local original = BANK[alias]
+        BANK[alias] = function(self, ...)
+            local result = classCall(NativeBank, nativeMethod, ...)
+            if type(result) == "boolean" or type(result) == "number" then return result end
+            if type(original) == "function" then return original(self, ...) end
+            return false
+        end
+    end
+
+    local originalInventoryContains = BANK.InventoryContains
+    BANK.InventoryContains = function(self, item)
+        local result
+        if type(item) == "table" then
+            result = classCall(Inventory, "ContainsAll", item)
+        else
+            result = classCall(Inventory, "Contains", item)
+        end
+        if type(result) == "boolean" then return result end
+        return originalInventoryContains(self, item)
+    end
+
+    local originalInventoryContainsAny = BANK.InventoryContainsAny
+    BANK.InventoryContainsAny = function(self, item)
+        local result = classCall(Inventory, "ContainsAny", item)
+        if type(result) == "boolean" then return result end
+        return originalInventoryContainsAny(self, item)
+    end
+
+    local originalInventoryGetItemAmount = BANK.InventoryGetItemAmount
+    BANK.InventoryGetItemAmount = function(self, item)
+        local result = classCall(Inventory, "GetItemAmount", item)
+        if type(result) == "number" then return result end
+        return originalInventoryGetItemAmount(self, item)
+    end
+
+    local originalIsEquipped = BANK.IsEquipped
+    BANK.IsEquipped = function(self, item)
+        local result = classCall(Equipment, "Contains", item)
+        if type(result) == "boolean" then return result end
+        return originalIsEquipped(self, item)
+    end
+
+    local originalEquipmentContains = BANK.EquipmentContains
+    BANK.EquipmentContains = function(self, item)
+        local result
+        if type(item) == "table" then
+            result = classCall(Equipment, "ContainsAll", item)
+        else
+            result = classCall(Equipment, "Contains", item)
+        end
+        if type(result) == "boolean" then return result end
+        return originalEquipmentContains(self, item)
+    end
+
+    local originalEquipmentContainsAny = BANK.EquipmentContainsAny
+    BANK.EquipmentContainsAny = function(self, item)
+        local result = classCall(Equipment, "ContainsAny", item)
+        if type(result) == "boolean" then return result end
+        return originalEquipmentContainsAny(self, item)
+    end
+
+    local originalEquipmentGetItemAmount = BANK.EquipmentGetItemAmount
+    BANK.EquipmentGetItemAmount = function(self, item)
+        local ok, items = pcall(function() return Equipment:GetItems() end)
+        items = ok and stateToTable(items) or nil
+        if type(items) == "table" then
+            local total = 0
+            for _, it in pairs(items) do
+                local itType = type(it)
+                if itType == "table" or itType == "userdata" then
+                    local id = tonumber(it.id or it.item_id)
+                    if id == item then total = total + (tonumber(it.amount or it.item_stack) or 1) end
+                end
+            end
+            return total
+        end
+        return originalEquipmentGetItemAmount(self, item)
+    end
+end
+
 ----------------------------------------------------------------------------------------------------
 --# SECTION: DX.Quest — Spectre011 quest.lua v1.1.0 (dialog/movement helpers), vendored
 --#   https://github.com/spectre011-code/Public-ME-Scripts/blob/main/Libraries/quest.lua
@@ -8012,19 +8527,17 @@ QUEST.Interfaces.ChatOptions = { { 1188, 5, -1, -1}, { 1188, 3, -1, 5}, { 1188, 
 ---@param seconds number
 ---@return boolean
 function QUEST:Sleep(seconds)
-    local endTime = os.clock() + seconds
-    while API.Read_LoopyLoop() and os.clock() < endTime do
-    end
-    return true
+    return sleepWall(seconds)
 end
 
 -- Is the option dialog box open
 ---@return boolean
 function QUEST:HasOption()
-    local option = API.ScanForInterfaceTest2Get(false, self.Interfaces.ChatOptions)
+    local option = scanInterface(false, self.Interfaces.ChatOptions)
 
-    if #option > 0 and #option[1].textids > 0 then
-        return option[1].textids
+    local firstOption = option[1]
+    if firstOption ~= nil and type(firstOption.textids) == "string" and #firstOption.textids > 0 then
+        return firstOption.textids
     end
 
     return false
@@ -8057,7 +8570,7 @@ end
 -- Is a Dialogue Window open
 ---@return boolean
 function QUEST:DialogBoxOpen()
-    return API.VB_FindPSett(2874, 1, 0).state == 12
+    return (DX.Vars.state(2874, 1, 0) or 0) == 12
 end
 
 -- Presses space bar with sleep added after
@@ -8070,9 +8583,9 @@ end
 ---@param timeout number
 ---@return boolean
 function QUEST:WaitForDialogBox(timeout)
-    local startTime = os.clock()
+    local startTime = nowWall()
     while API.Read_LoopyLoop() and not QUEST:DialogBoxOpen() do
-        if os.clock() - startTime > timeout then
+        if nowWall() - startTime > timeout then
             return false
         end
         QUEST:Sleep(0.6)
@@ -8087,7 +8600,8 @@ end
 ---@param radius number
 ---@return boolean
 function QUEST:IsPlayerInArea(x, y, z, radius)
-    local coord = API.PlayerCoord()
+    local coord = safePlayerCoord()
+    if coord == nil then return false end
     local dx = math.abs(coord.x - x)
     local dy = math.abs(coord.y - y)
     local distance = math.sqrt(dx^2 + dy^2)
@@ -8106,7 +8620,7 @@ end
 ---@return boolean
 function QUEST:MoveTo(X, Y, Z, Tolerance)
     while API.Read_LoopyLoop() and not QUEST:IsPlayerInArea(X, Y, Z, Tolerance + 2) do
-        if not API.IsPlayerMoving_(API.GetLocalPlayerName()) then
+        if not safeIsPlayerMoving(safeLocalPlayerName()) then
             print("Not moving. Walking...")
             API.DoAction_WalkerW(WPOINT.new(X + math.random(-Tolerance, Tolerance),Y + math.random(-Tolerance, Tolerance),Z))
         end
@@ -8118,7 +8632,7 @@ end
 -- Wait until the object appears
 ---@return boolean
 function QUEST:WaitForObjectToAppear(ObjID, ObjType)    
-    local objects = API.GetAllObjArray1({ObjID}, 75, {ObjType})
+    local objects = objectArray(API.GetAllObjArray1, {ObjID}, 75, {ObjType})
     if objects and #objects > 0 then
         for _, object in ipairs(objects) do
             local id = object.Id or 0
@@ -8140,7 +8654,7 @@ end
 ---@param ObjType number
 ---@return boolean
 function QUEST:DoesObjectExist(ObjID, Range, ObjType)
-    local objects = API.GetAllObjArray1({ObjID}, Range, {ObjType})
+    local objects = objectArray(API.GetAllObjArray1, {ObjID}, Range, {ObjType})
     if objects and #objects > 0 then
         for _, object in ipairs(objects) do
             if object.Id == ObjID and ObjType == object.Type then
@@ -8155,7 +8669,7 @@ end
 ---@param ObjID number
 ---@return boolean
 function QUEST:Bool1Check(ObjID)
-    local objects = API.GetAllObjArray1({ObjID}, 75, {12})
+    local objects = objectArray(API.GetAllObjArray1, {ObjID}, 75, {12})
     if objects and #objects > 0 then
         for _, object in ipairs(objects) do
             if object.Bool1 == 1 then 
@@ -8169,7 +8683,7 @@ end
 -- Check if the player is in a cutscene(maybe)
 ---@return boolean
 function QUEST:IsInCutscene()
-    return API.GetVarbitValue(16903) == 1
+    return safeVarbitValue(16903) == 1
 end
 
 DX.Quest = QUEST
@@ -8191,16 +8705,13 @@ local VERSION = "1.0"
 ---@param seconds number
 ---@return boolean
 function SpectreUtils.Sleep(seconds)
-    local endTime = os.clock() + seconds
-    while os.clock() < endTime do
-    end
-    return true
+    return sleepWall(seconds)
 end
 
 --Prints all the buffs
 ---@return boolean
 function SpectreUtils.GetBuffs()
-    local buffs = API.Buffbar_GetAllIDs()
+    local buffs = buffbarArray(false)
     if buffs then
         for _, object in ipairs(buffs) do
             print("----------")
@@ -8217,9 +8728,9 @@ end
 --Prints all the debuffs
 ---@return boolean
 function SpectreUtils.GetDebuffs()
-    local debuffs = API.DeBuffbar_GetAllIDs()
+    local debuffs = buffbarArray(true)
     if debuffs then
-        for _, object in ipairs(buffs) do
+        for _, object in ipairs(debuffs) do
             print("----------")
             print("id: ", object.id)
             print("found: ", object.found)
@@ -8234,7 +8745,8 @@ end
 --Prints all the items in inventory
 ---@return boolean
 function SpectreUtils.GetItemsInInventory()
-    local items = API.ReadInvArrays33()
+    local okInv, rawItems = pcall(API.ReadInvArrays33)
+    local items = okInv and stateToTable(rawItems) or nil
     if items and #items > 0 then
         for _, item in ipairs(items) do
             print("-----------------")
@@ -8273,7 +8785,12 @@ end
 ---@param BarID number
 ---@return boolean
 function SpectreUtils.GetAbilitiesFromBar(BarID)
-    local bar = API.GetABarInfo(BarID)
+    local ok, rawBar = pcall(API.GetABarInfo, BarID)
+    local bar = ok and stateToTable(rawBar) or nil
+    if type(bar) ~= "table" then
+        print("GetAbilitiesFromBar: unable to read action bar")
+        return false
+    end
     for _, ability in ipairs(bar) do
         print("----------------------------")
         print("ability.slot: ", ability.slot)
@@ -8295,8 +8812,10 @@ end
 ---@param Type table|number
 ---@return boolean
 function SpectreUtils.GetAllObjects(Id, Range, Type)
-    local objects = API.GetAllObjArray1({Id}, Range, {Type})
-    if objects and #objects > 0 then
+    local ids = type(Id) == "table" and Id or { Id }
+    local types = type(Type) == "table" and Type or { Type }
+    local objects = objectArray(API.GetAllObjArray1, ids, Range, types) or {}
+    if #objects > 0 then
         for _, object in ipairs(objects) do
             print("---------------------------------")  
             print("object.Mem: ", object.Mem)
@@ -8337,8 +8856,12 @@ end
 ---@return boolean
 function SpectreUtils.GetVB(VB)
     local var = API.VB_FindPSettinOrder(VB)
+    if type(var) ~= "table" then
+        print("VB unavailable: " .. tostring(VB))
+        return false
+    end
     print("--------------------------")
-    print("state: " .. var.state)
+    print("state: " .. tostring(var.state))
     print("addr: " .. var.addr)
     print("indexaddr_orig: " .. var.indexaddr_orig)
     print("id: " .. var.id)
@@ -8350,7 +8873,7 @@ end
 ---@param containerId number The ID of the container to print contents from
 ---@return nil Prints to console but doesnt return a value
 function SpectreUtils.PrintContainerContents(containerId)
-    local items = API.Container_Get_all(containerId)
+    local items = containerArray(containerId)
     if not items or #items == 0 then
         print("Container is empty")
         return
@@ -8405,7 +8928,8 @@ end
 ---@param radius number
 ---@return boolean
 function SpectreUtils.IsPlayerInArea(x, y, z, radius)
-    local coord = API.PlayerCoord()
+    local coord = safePlayerCoord()
+    if coord == nil then return false end
     local dx = math.abs(coord.x - x)
     local dy = math.abs(coord.y - y)
     local distance = math.sqrt(dx^2 + dy^2)
@@ -8422,8 +8946,8 @@ end
 ---@param z number
 ---@return boolean
 function SpectreUtils.IsPlayerAtCoords(x, y, z)
-    local coord = API.PlayerCoord()
-    if x == coord.x and y == coord.y and z == coord.z then
+    local coord = safePlayerCoord()
+    if coord ~= nil and x == coord.x and y == coord.y and z == coord.z then
         return true
     else
         return false
@@ -8452,7 +8976,7 @@ function SpectreUtils.TimerHitZero()
         InterfaceComp5.new(861, 4, -1, 0),
         InterfaceComp5.new(861, 8, -1, 0)
     }
-    local result = API.ScanForInterfaceTest2Get(false, timer)
+    local result = scanInterface(false, timer)
     if result and #result > 0 and result[1].textids then
         local textids = result[1].textids
         local startIndex, endIndex = string.find(textids, "00:00")
@@ -8513,7 +9037,7 @@ end
 ---@return boolean
 function SpectreUtils.WaitForObjectToAppear(ObjID, ObjType)
     while API.Read_LoopyLoop() do
-        local objects = API.GetAllObjArray1({ObjID}, 75, {ObjType})
+        local objects = objectArray(API.GetAllObjArray1, {ObjID}, 75, {ObjType})
         if objects and #objects > 0 then
             for _, object in ipairs(objects) do
                 local id = object.Id or 0
@@ -8566,7 +9090,7 @@ function SpectreUtils.ActivatePrayer(PrayerBuffID)
         return
     end
     local currentTick = API.Get_tick()
-    if not API.Buffbar_GetIDstatus(PrayerBuffID).found then
+    if not DX.Prayer.isActive(PrayerBuffID) then
         if activationTick == 0 or currentTick > activationTick + delayTicks then
             if API.DoAction_Ability(PrayerName, 1, API.OFF_ACT_GeneralInterface_route) then
                 activationTick = currentTick
@@ -8599,7 +9123,7 @@ function SpectreUtils.DeactivatePrayer(PrayerBuffID)
         return
     end
     local currentTick = API.Get_tick()
-    if API.Buffbar_GetIDstatus(PrayerBuffID).found then
+    if DX.Prayer.isActive(PrayerBuffID) then
         if activationTick == 0 or currentTick > activationTick + delayTicks then
             if API.DoAction_Ability(PrayerName, 1, API.OFF_ACT_GeneralInterface_route) then
                 activationTick = currentTick
@@ -8615,7 +9139,7 @@ end
 ---@param buffID number
 ---@return boolean
 function SpectreUtils.CheckIncenseStick(buffID)
-    local buffs = API.Buffbar_GetAllIDs()
+    local buffs = buffbarArray(false)
     local found = false
     if buffs then
         for _, object in ipairs(buffs) do
@@ -8684,17 +9208,25 @@ function SpectreUtils.inventoryContainsAny(ids)
     return false
 end
 
+local function spectreAbilityReady(ab)
+    local abType = type(ab)
+    return (abType == "table" or abType == "userdata")
+        and ab.id ~= 0 and ab.enabled and (ab.cooldown_timer or 0) < 1
+end
+
 --Surges if the player is facing the specified orientation
 ---@param Orientation number
 ---@return boolean
 function SpectreUtils.SurgeIfFacing(Orientation)
-    local Surge = API.GetABs_id(14233)
-    local PlayerFacing = math.floor(API.calculatePlayerOrientation())
+    local Surge = abilityById(14233)
+    local okFacing, facingValue = pcall(API.calculatePlayerOrientation)
+    if not okFacing or type(facingValue) ~= "number" then return false end
+    local PlayerFacing = math.floor(facingValue)
     if PlayerFacing == 0 then PlayerFacing = 360 end
     if Orientation == 0 then Orientation = 360 end
     
     if Orientation == PlayerFacing then
-        if (Surge.id ~= 0 and Surge.enabled and Surge.cooldown_timer < 1) then
+        if spectreAbilityReady(Surge) then
             if API.DoAction_Ability_Direct(Surge, 1, API.OFF_ACT_GeneralInterface_route) then
                 return true
             else
@@ -8710,9 +9242,9 @@ end
 ---@param Z number
 ---@return boolean
 function SpectreUtils.Dive(X, Y, Z)
-    local Bdive = API.GetABs_id(30331)
-    local Dive = API.GetABs_id(23714)
-    if (Bdive.id ~= 0 and Bdive.enabled and Bdive.cooldown_timer < 1) or (Dive.id ~= 0 and Bdive.enabled and Dive.cooldown_timer < 1) then
+    local Bdive = abilityById(30331)
+    local Dive = abilityById(23714)
+    if spectreAbilityReady(Bdive) or spectreAbilityReady(Dive) then
         if not API.DoAction_BDive_Tile(WPOINT.new(X, Y, Z)) then
             if API.DoAction_Dive_Tile(WPOINT.new(X, Y, Z)) then
                 return true
@@ -8737,10 +9269,12 @@ function SpectreUtils.GetGWD2KillCounts()
     local results = {}
 
     for i, baseAddress in ipairs(baseAddresses) do
-        local data = API.ScanForInterfaceTest2Get(false, baseAddress)
-        if #data >= 0 then
-            local amount = API.ReadCharsLimit(data[1].memloc + API.I_itemids3, 255)
-            results[keyNames[i]] = tonumber(amount)
+        local data = scanInterface(false, baseAddress)
+        results[keyNames[i]] = 0
+        local first = data[1]
+        if first ~= nil and type(first.memloc) == "number" and type(API.I_itemids3) == "number" then
+            local okRead, amount = pcall(API.ReadCharsLimit, first.memloc + API.I_itemids3, 255)
+            if okRead then results[keyNames[i]] = tonumber(amount) or 0 end
         end
     end
 
@@ -9239,7 +9773,7 @@ function Slib:WriteToLogFile(Level, Message)
         
         -- If no cached name, try to get current player name
         if not PlayerName then
-            local CurrentPlayerName = API.GetLocalPlayerName()
+            local CurrentPlayerName = safeLocalPlayerName()
             if CurrentPlayerName and CurrentPlayerName ~= "" then
                 -- Cache the valid player name for future use
                 self._cachedPlayerName = CurrentPlayerName
@@ -9675,8 +10209,7 @@ function Slib:Sleep(Duration, Unit)
         local TargetTick = StartTick + Duration
         
         while API.Read_LoopyLoop() and API.Get_tick() < TargetTick do
-            -- Yield CPU briefly while waiting for ticks
-            collectgarbage("step", 1)
+            API.RandomSleep2(20, 0, 0)
         end
         
         return API.Get_tick() >= TargetTick
@@ -9703,20 +10236,9 @@ function Slib:Sleep(Duration, Unit)
         return false
     end
     
-    -- Implement sleep logic
-    local StartTime = os.clock()
-    local LastYield = StartTime
-    
-    while API.Read_LoopyLoop() and (os.clock() - StartTime) < TargetDuration do
-        -- Yield CPU at appropriate intervals based on duration
-        if (os.clock() - LastYield) >= YieldInterval then
-            -- Force garbage collection periodically to yield CPU
-            collectgarbage("step", 1)
-            LastYield = os.clock()
-        end
-    end
-    
-    return (os.clock() - StartTime) >= TargetDuration
+    -- Implement sleep logic without a busy loop. YieldInterval is retained
+    -- for API compatibility; the shared sleeper wakes at most every 100 ms.
+    return sleepWall(TargetDuration)
 end
 
 -- Sleeps for a random duration between min and max values
@@ -9743,8 +10265,15 @@ function Slib:RandomSleep(MinDuration, MaxDuration, Unit)
     -- Generate random duration
     local Duration
     if string.lower(Unit) == "tick" or string.lower(Unit) == "ticks" or string.lower(Unit) == "t" then
-        -- For ticks, use integer values
-        Duration = math.random(MinDuration, MaxDuration)
+        -- For ticks, use integer values. Fractional inputs are clamped inward;
+        -- Lua errors when math.random receives non-integral bounds.
+        local minTick = math.ceil(MinDuration)
+        local maxTick = math.floor(MaxDuration)
+        if minTick > maxTick then
+            self:Error("[RandomSleep] No whole tick exists inside the requested range")
+            return false
+        end
+        Duration = math.random(minTick, maxTick)
         self:Info(string.format("[RandomSleep] Sleeping for %d %s", Duration, Unit))
     else
         -- For time-based units, use decimal values
@@ -9775,7 +10304,7 @@ function Slib:SleepUntil(ConditionFunc, TimeoutSeconds, CheckIntervalMs)
         return false
     end
     
-    local StartTime = os.clock()
+    local StartTime = nowWall()
     local MaxTime = TimeoutSeconds
     local CheckCount = 0
     
@@ -9785,7 +10314,7 @@ function Slib:SleepUntil(ConditionFunc, TimeoutSeconds, CheckIntervalMs)
         CheckCount = CheckCount + 1
         
         -- Check timeout
-        if (os.clock() - StartTime) >= MaxTime then
+        if (nowWall() - StartTime) >= MaxTime then
             self:Warn("Timeout reached (" .. TimeoutSeconds .. "s) after " .. CheckCount .. " condition checks")
             return false
         end
@@ -9798,7 +10327,7 @@ function Slib:SleepUntil(ConditionFunc, TimeoutSeconds, CheckIntervalMs)
         end
         
         if Result then
-            local Elapsed = os.clock() - StartTime
+            local Elapsed = nowWall() - StartTime
             self:Info("Condition met after " .. string.format("%.2f", Elapsed) .. " seconds (" .. CheckCount .. " checks)")
             return true
         end
@@ -9835,7 +10364,7 @@ function Slib:WorkSleepUntil(ConditionFunc, TimeoutSeconds, CheckIntervalMs, Act
         return false
     end
 
-    local StartTime = os.clock()
+    local StartTime = nowWall()
     local MaxTime = TimeoutSeconds
     local CheckCount = 0
     local ActionClickInterval = math.max(1, math.floor(ActionInterval / CheckIntervalMs))
@@ -9846,7 +10375,7 @@ function Slib:WorkSleepUntil(ConditionFunc, TimeoutSeconds, CheckIntervalMs, Act
         CheckCount = CheckCount + 1
 
         -- Check timeout
-        if (os.clock() - StartTime) >= MaxTime then
+        if (nowWall() - StartTime) >= MaxTime then
             self:Warn("Timeout reached (" .. TimeoutSeconds .. "s) after " .. CheckCount .. " condition checks")
             return false
         end
@@ -9859,7 +10388,7 @@ function Slib:WorkSleepUntil(ConditionFunc, TimeoutSeconds, CheckIntervalMs, Act
         end
 
         if Result then
-            local Elapsed = os.clock() - StartTime
+            local Elapsed = nowWall() - StartTime
             self:Info("Condition met after " .. string.format("%.2f", Elapsed) .. " seconds (" .. CheckCount .. " checks)")
             return true
         end
@@ -9985,7 +10514,7 @@ end
 ---@return boolean Success True if buffs were found and printed, false if no buffs or error occurred
 function Slib:PrintBuffs()
     -- Protected API call with validation
-    local Buffs = API.Buffbar_GetAllIDs()
+    local Buffs = buffbarArray(false)
     
     -- Check if API returned valid data
     if not Buffs then
@@ -10043,7 +10572,7 @@ end
 ---@return boolean Success True if debuffs were found and printed, false if no debuffs or error occurred
 function Slib:PrintDebuffs()
     -- Protected API call with validation
-    local Debuffs = API.DeBuffbar_GetAllIDs()
+    local Debuffs = buffbarArray(true)
     
     -- Check if API returned valid data
     if not Debuffs then
@@ -10125,7 +10654,7 @@ function Slib:PrintContainer(ContainerId)
     end
     
     -- API call to get container contents
-    local Items = API.Container_Get_all(ContainerId)
+    local Items = containerArray(ContainerId)
     
     -- Check if API returned valid data
     if not Items then
@@ -10297,7 +10826,7 @@ function Slib:FindItemInContainers(ItemId)
         end
         
         -- Get container contents
-        local Items = API.Container_Get_all(ContainerId)
+        local Items = containerArray(ContainerId)
         
         -- Skip if API returned invalid data
         if not Items then
@@ -10428,7 +10957,8 @@ function Slib:PrintAbilityBar(BarId)
     
     -- Process each ability bar
     for _, Bar in ipairs(BarTable) do
-        local BarInfo = API.GetABarInfo(Bar)
+        local okBar, rawBarInfo = pcall(API.GetABarInfo, Bar)
+        local BarInfo = okBar and stateToTable(rawBarInfo) or nil
         
         if not BarInfo then
             self:Warn("Unable to get ability bar " .. Bar)
@@ -10573,7 +11103,7 @@ function Slib:PrintObjects(Id, Range, Type)
     local TypeTable = type(Type) == "table" and Type or {Type}
     
     -- Direct API call
-    local Objects = API.GetAllObjArray1(IdTable, Range, TypeTable)
+    local Objects = objectArray(API.GetAllObjArray1, IdTable, Range, TypeTable)
     
     -- Check if API returned valid data
     if not Objects then
@@ -10933,7 +11463,7 @@ function Slib:PrintInterfaceInfo(TargetUnder, InterfaceToScan)
             
             -- Try to get the exact interface at this path
             local ExactSuccess, ExactInterface = pcall(function() 
-                return API.ScanForInterfaceTest2Get(false, CurrentPath) 
+                return scanInterface(false, CurrentPath)
             end)
             
             if ExactSuccess and ExactInterface and #ExactInterface > 0 then
@@ -11185,7 +11715,7 @@ function Slib:PrintInterfaceInfo(TargetUnder, InterfaceToScan)
             
             -- Now get all children of this path
             local ChildrenSuccess, Children = pcall(function() 
-                return API.ScanForInterfaceTest2Get(true, CurrentPath) 
+                return scanInterface(true, CurrentPath)
             end)
             
             if not ChildrenSuccess or not Children or #Children == 0 then
@@ -11240,7 +11770,7 @@ function Slib:PrintInterfaceInfo(TargetUnder, InterfaceToScan)
     else
         -- Single interface scan (exact path)
         local Success, Interface = pcall(function() 
-            return API.ScanForInterfaceTest2Get(false, InterfaceToScan) 
+            return scanInterface(false, InterfaceToScan)
         end)
         
         if not Success then
@@ -11275,7 +11805,7 @@ function Slib:PrintInterfaceInfo(TargetUnder, InterfaceToScan)
             VisitedPaths[PathKey] = true
             
             local ExactSuccess, ExactInterface = pcall(function() 
-                return API.ScanForInterfaceTest2Get(false, CurrentPath) 
+                return scanInterface(false, CurrentPath)
             end)
             
             if ExactSuccess and ExactInterface and #ExactInterface > 0 then
@@ -11703,7 +12233,7 @@ function Slib:PrintCurrencyPouch()
     
     -- Process each interface configuration
     for I = 1, #self.Interfaces.CurrencyPouch do
-        local Interface = API.ScanForInterfaceTest2Get(true, self.Interfaces.CurrencyPouch[I])
+        local Interface = scanInterface(true, self.Interfaces.CurrencyPouch[I])
         
         -- Count valid items in this interface
         local ValidItems = 0
@@ -11824,7 +12354,7 @@ function Slib:PrintRunes()
     print("Necromancy Runes (Inventory + Nexus):")
     print("+================================+")
     
-    local NexusRunes = API.Container_Get_all(953)
+    local NexusRunes = containerArray(953)
     
     for _, Rune in pairs(self.Items.Runes.Necromancy) do
         -- Get inventory amount
@@ -11956,7 +12486,7 @@ function Slib:IsPlayerInArea(X, Y, Z, Radius)
     end
     
     -- Get player coordinates safely
-    local Coord = API.PlayerCoord()
+    local Coord = safePlayerCoord()
     if not Coord then
         self:Error("Failed to get player coordinates")
         return false
@@ -11991,7 +12521,7 @@ function Slib:IsPlayerInRectangle(MinX, MaxX, MinY, MaxY, Z)
         return false
     end
     
-    local Coord = API.PlayerCoord()
+    local Coord = safePlayerCoord()
     if not Coord then
         self:Error("Failed to get player coordinates")
         return false
@@ -12020,7 +12550,7 @@ function Slib:IsPlayerAtCoords(X, Y, Z)
     end
     
     -- Get player coordinates safely
-    local Coord = API.PlayerCoord()
+    local Coord = safePlayerCoord()
     if not Coord then
         self:Error("Failed to get player coordinates")
         return false
@@ -12038,7 +12568,7 @@ function Slib:GetInstanceTimer()
         return ""
     end
     
-    local Result = API.ScanForInterfaceTest2Get(false, self.Interfaces.InstanceTimer[1])
+    local Result = scanInterface(false, self.Interfaces.InstanceTimer[1])
     if not Result then
         self:Warn("Failed to scan instance timer interface")
         return ""
@@ -12108,7 +12638,7 @@ function Slib:GetGWD1KillCounts()
         local FactionName = FactionNames[i]
         
         -- Scan interface for faction data
-        local Data = API.ScanForInterfaceTest2Get(false, BaseAddress)
+        local Data = scanInterface(false, BaseAddress)
         if not Data then
             self:Warn(string.format("[GetGWD1KillCounts] Failed to scan interface for %s", FactionName))
             Results[FactionName] = 0
@@ -12129,14 +12659,15 @@ function Slib:GetGWD1KillCounts()
         
         -- Get the first element and validate it
         local Element = Data[1]
-        if not Element or not Element.memloc then
+        if not Element or type(Element.memloc) ~= "number" or type(API.I_itemids3) ~= "number" then
             self:Warn(string.format("[GetGWD1KillCounts] Invalid element data for %s", FactionName))
             Results[FactionName] = 0
             goto continue
         end
         
         -- Read kill count from memory
-        local Amount = API.ReadCharsLimit(Element.memloc + API.I_itemids3, 255)
+        local okRead, readAmount = pcall(API.ReadCharsLimit, Element.memloc + API.I_itemids3, 255)
+        local Amount = okRead and readAmount or nil
         if not Amount then
             self:Warn(string.format("[GetGWD1KillCounts] Failed to read kill count for %s", FactionName))
             Results[FactionName] = 0
@@ -12180,7 +12711,7 @@ function Slib:GetGWD2KillCounts()
         local FactionName = FactionNames[i]
         
         -- Scan interface for faction data
-        local Data = API.ScanForInterfaceTest2Get(false, BaseAddress)
+        local Data = scanInterface(false, BaseAddress)
         if not Data then
             self:Warn(string.format("[GetGWD2KillCounts] Failed to scan interface for %s", FactionName))
             Results[FactionName] = 0
@@ -12201,14 +12732,15 @@ function Slib:GetGWD2KillCounts()
         
         -- Get the first element and validate it
         local Element = Data[1]
-        if not Element or not Element.memloc then
+        if not Element or type(Element.memloc) ~= "number" or type(API.I_itemids3) ~= "number" then
             self:Warn(string.format("[GetGWD2KillCounts] Invalid element data for %s", FactionName))
             Results[FactionName] = 0
             goto continue
         end
         
         -- Read kill count from memory
-        local Amount = API.ReadCharsLimit(Element.memloc + API.I_itemids3, 255)
+        local okRead, readAmount = pcall(API.ReadCharsLimit, Element.memloc + API.I_itemids3, 255)
+        local Amount = okRead and readAmount or nil
         if not Amount then
             self:Warn(string.format("[GetGWD2KillCounts] Failed to read kill count for %s", FactionName))
             Results[FactionName] = 0
@@ -12327,7 +12859,7 @@ function Slib:WaitForObjectToAppear(ObjID, Range, ObjType, TimeoutSeconds)
     local ObjIdTable = type(ObjID) == "table" and ObjID or {ObjID}
     local ObjTypeTable = type(ObjType) == "table" and ObjType or {ObjType}
     
-    local StartTime = os.clock()
+    local StartTime = nowWall()
     local MaxTime = TimeoutSeconds
     
     -- Create descriptive strings for logging
@@ -12338,13 +12870,13 @@ function Slib:WaitForObjectToAppear(ObjID, Range, ObjType, TimeoutSeconds)
     
     while API.Read_LoopyLoop() do
         -- Check timeout
-        if (os.clock() - StartTime) >= MaxTime then
+        if (nowWall() - StartTime) >= MaxTime then
             self:Warn("Timeout reached (" .. TimeoutSeconds .. "s) while waiting for object ID(s) [" .. ObjIdStr .. "]")
             return false
         end
         
         -- Search for the objects
-        local Objects = API.GetAllObjArray1(ObjIdTable, Range, ObjTypeTable)
+        local Objects = objectArray(API.GetAllObjArray1, ObjIdTable, Range, ObjTypeTable)
         
         if not Objects then
             self:Warn("API returned nil for object search")
@@ -12385,7 +12917,7 @@ function Slib:WaitForObjectToAppear(ObjID, Range, ObjType, TimeoutSeconds)
                 end
                 
                 if IdMatch and TypeMatch then
-                    local Elapsed = os.clock() - StartTime
+                    local Elapsed = nowWall() - StartTime
                     self:Info("Object found! ID " .. Id .. " (Type " .. ObjectType .. ") after " .. string.format("%.1f", Elapsed) .. " seconds")
                     return true
                 end
@@ -12431,7 +12963,7 @@ function Slib:WaitForObjectToAppear2(ObjID, Range, ObjType, x, y, z, TimeoutSeco
     local ObjIdTable = type(ObjID) == "table" and ObjID or {ObjID}
     local ObjTypeTable = type(ObjType) == "table" and ObjType or {ObjType}
     
-    local StartTime = os.clock()
+    local StartTime = nowWall()
     local MaxTime = TimeoutSeconds
     
     -- Create descriptive strings for logging
@@ -12446,13 +12978,13 @@ function Slib:WaitForObjectToAppear2(ObjID, Range, ObjType, x, y, z, TimeoutSeco
     
     while API.Read_LoopyLoop() do
         -- Check timeout
-        if (os.clock() - StartTime) >= MaxTime then
+        if (nowWall() - StartTime) >= MaxTime then
             self:Warn("Timeout reached (" .. TimeoutSeconds .. "s) while waiting for object ID(s) [" .. ObjIdStr .. "]")
             return false
         end
         
         -- Search for the objects using GetAllObjArray2
-        local Objects = API.GetAllObjArray2(ObjIdTable, Range, ObjTypeTable, Tile)
+        local Objects = objectArray(API.GetAllObjArray2, ObjIdTable, Range, ObjTypeTable, Tile)
         
         if not Objects then
             self:Warn("API returned nil for object search")
@@ -12493,7 +13025,7 @@ function Slib:WaitForObjectToAppear2(ObjID, Range, ObjType, x, y, z, TimeoutSeco
                 end
                 
                 if IdMatch and TypeMatch then
-                    local Elapsed = os.clock() - StartTime
+                    local Elapsed = nowWall() - StartTime
                     self:Info("Object found! ID " .. Id .. " (Type " .. ObjectType .. ") after " .. string.format("%.1f", Elapsed) .. " seconds")
                     return true
                 end
@@ -12532,7 +13064,7 @@ function Slib:FindObj(ObjId, Distance, ObjType)
     local ObjTypeTable = type(ObjType) == "table" and ObjType or {ObjType}
     
     -- Search for objects
-    local Objects = API.GetAllObjArray1(ObjIdTable, Distance, ObjTypeTable)
+    local Objects = objectArray(API.GetAllObjArray1, ObjIdTable, Distance, ObjTypeTable)
     
     if not Objects or #Objects == 0 then
         return nil
@@ -12581,7 +13113,7 @@ function Slib:FindObj2(ObjId, Distance, ObjType, x, y, z)
     local Tile = WPOINT.new(x, y, z)
     
     -- Search for objects using GetAllObjArray2
-    local Objects = API.GetAllObjArray2(ObjIdTable, Distance, ObjTypeTable, Tile)
+    local Objects = objectArray(API.GetAllObjArray2, ObjIdTable, Distance, ObjTypeTable, Tile)
     
     if not Objects or #Objects == 0 then
         return nil
@@ -12613,7 +13145,7 @@ function Slib:HasBuff(BuffId)
     end
     
     -- Protected API call with validation
-    local Buffs = API.Buffbar_GetAllIDs()
+    local Buffs = buffbarArray(false)
     
     -- Check if API returned valid data
     if not Buffs then
@@ -12667,7 +13199,7 @@ function Slib:HasDebuff(DebuffId)
     end
     
     -- Protected API call with validation
-    local Debuffs = API.DeBuffbar_GetAllIDs()
+    local Debuffs = buffbarArray(true)
     
     -- Check if API returned valid data
     if not Debuffs then
@@ -12729,7 +13261,7 @@ function Slib:CurrencyPouchContains(Ids)
     
     -- Scan all currency pouch interfaces
     for I = 1, #self.Interfaces.CurrencyPouch do
-        local Interface = API.ScanForInterfaceTest2Get(true, self.Interfaces.CurrencyPouch[I])
+        local Interface = scanInterface(true, self.Interfaces.CurrencyPouch[I])
         if Interface and (type(Interface) == "table" or type(Interface) == "userdata") then
             for _, Item in pairs(Interface) do
                 if Item and Item.itemid1 and Item.itemid1 >= 0 then
@@ -12759,7 +13291,7 @@ function Slib:AreaLootIsOpen()
     end
     
     -- Scan for the area loot interface
-    local Interface = API.ScanForInterfaceTest2Get(true, self.Interfaces.AreaLoot[1])
+    local Interface = scanInterface(true, self.Interfaces.AreaLoot[1])
     if not Interface then
         return false
     end
@@ -12795,7 +13327,7 @@ function Slib:AreaLootGetItems()
     end
     
     -- Scan for the area loot interface
-    local Interface = API.ScanForInterfaceTest2Get(true, self.Interfaces.AreaLoot[1])
+    local Interface = scanInterface(true, self.Interfaces.AreaLoot[1])
     if not Interface then
         self:Error("[AreaLootGetItems] Failed to scan area loot interface")
         return nil
@@ -12892,7 +13424,7 @@ end
 -- Checks if the instance interface is currently open
 ---@return boolean IsOpen True if instance interface is open, false otherwise
 function Slib:InstanceInterfaceIsOpen()
-    local Interface = API.ScanForInterfaceTest2Get(true, self.Interfaces.InstanceOptions[1])
+    local Interface = scanInterface(true, self.Interfaces.InstanceOptions[1])
     return #Interface > 0
 end
 
@@ -12912,21 +13444,32 @@ function Slib:GetInstanceInterfaceOptions()
     end
 
     -- Retrieve interface elements for each option
-    local MaxPlayersRaw = API.ScanForInterfaceTest2Get(true, self.Interfaces.InstanceOptions[2])
-    local MinCombatRaw = API.ScanForInterfaceTest2Get(true, self.Interfaces.InstanceOptions[3])
-    local SpawnSpeedRaw = API.ScanForInterfaceTest2Get(true, self.Interfaces.InstanceOptions[4])
-    local ProtectionRaw = API.ScanForInterfaceTest2Get(true, self.Interfaces.InstanceOptions[5])
-    
-    -- Parse values with proper nil checking
-    local MaxPlayersTreated = tonumber(API.ReadCharsLimit(MaxPlayersRaw[1].memloc + API.I_itemids3, 255))
-    local MinCombatTreated = tonumber(API.ReadCharsLimit(MinCombatRaw[1].memloc + API.I_itemids3, 255))
+    local MaxPlayersRaw = scanInterface(true, self.Interfaces.InstanceOptions[2])
+    local MinCombatRaw = scanInterface(true, self.Interfaces.InstanceOptions[3])
+    local SpawnSpeedRaw = scanInterface(true, self.Interfaces.InstanceOptions[4])
+    local ProtectionRaw = scanInterface(true, self.Interfaces.InstanceOptions[5])
+
+    -- Parse values with proper nil/type checking. A lagged scan can be empty
+    -- even when the interface state check succeeded moments earlier.
+    local function memoryNumber(scan)
+        local first = scan[1]
+        if first == nil or type(first.memloc) ~= "number" or type(API.I_itemids3) ~= "number" then return nil end
+        local ok, value = pcall(API.ReadCharsLimit, first.memloc + API.I_itemids3, 255)
+        return ok and tonumber(value) or nil
+    end
+    local MaxPlayersTreated = memoryNumber(MaxPlayersRaw)
+    local MinCombatTreated = memoryNumber(MinCombatRaw)
+    if MaxPlayersTreated == nil or MinCombatTreated == nil or SpawnSpeedRaw[1] == nil or ProtectionRaw[1] == nil then
+        self:Warn("[GetInstanceInterfaceOptions] Instance option scan incomplete")
+        return nil
+    end
     local SpawnSpeedTreated = tostring(SpawnSpeedRaw[1].textids)
     local ProtectionTreated = tostring(ProtectionRaw[1].textids)
 
     
     -- Get mode settings from varbits (convert 0/1 to false/true)
-    local PracticeMode = API.GetVarbitValue(27142) == 1
-    local HardMode = API.GetVarbitValue(27141) == 1
+    local PracticeMode = safeVarbitValue(27142) == 1
+    local HardMode = safeVarbitValue(27141) == 1
 
     -- Debug output for interface values
     if MaxPlayersTreated then
@@ -12958,14 +13501,15 @@ end
 -- Checks if the text input interface is currently open
 ---@return boolean IsOpen True if text input interface is open, false otherwise
 function Slib:TextInputIsOpen()
-    local Interface = API.ScanForInterfaceTest2Get(true, self.Interfaces.TextInput[1])
+    local Interface = scanInterface(true, self.Interfaces.TextInput[1])
     return #Interface > 0
 end
 
 -- Gets the player's facing direction as a compass direction
 ---@return string direction The compass direction: "N", "NE", "E", "SE", "S", "SW", "W", "NW"
 function Slib:PlayerFacing()
-    local Azimuth = API.calculatePlayerOrientation()
+    local okAzimuth, azimuthValue = pcall(API.calculatePlayerOrientation)
+    local Azimuth = okAzimuth and azimuthValue or nil
     
     if not Azimuth then
         self:Error("[PlayerFacing] Failed to get player orientation")
@@ -13024,7 +13568,7 @@ function Slib:CheckObjectBool1(ObjId, Range, ObjType)
     local ObjTypeTable = type(ObjType) == "table" and ObjType or {ObjType}
     
     -- Search for objects
-    local Objects = API.GetAllObjArray1(ObjIdTable, Range, ObjTypeTable)
+    local Objects = objectArray(API.GetAllObjArray1, ObjIdTable, Range, ObjTypeTable)
     
     if not Objects then
         self:Warn("[CheckObjectBool1] API returned nil for object search")
@@ -13096,7 +13640,7 @@ function Slib:GetRuneAmounts()
     end
     
     -- Get Necromancy Runes (inventory + nexus)
-    local NexusRunes = API.Container_Get_all(953)
+    local NexusRunes = containerArray(953)
     
     for RuneName, Rune in pairs(self.Items.Runes.Necromancy) do
         -- Get inventory amount
@@ -13129,7 +13673,7 @@ end
 --- Get the currently active spellbook
 ---@return string The name of the active spellbook ("Standard", "Ancient", "Lunar") or unknown
 function Slib:GetSpellBook()
-    local spellbook = API.GetVarbitValue(39733)
+    local spellbook = safeVarbitValue(39733)
     if spellbook == 0 then
         return "Standard"
     elseif spellbook == 1 then
@@ -13157,13 +13701,13 @@ function Slib:AbilityExists(AbilityIdOrName)
     
     -- Get ability data based on parameter type
     if type(AbilityIdOrName) == "number" then
-        AbilityData = API.GetABs_id(AbilityIdOrName)
+        AbilityData = abilityById(AbilityIdOrName)
         if not AbilityData or AbilityData.id == 0 then
             self:Warn(string.format("[AbilityExists] Ability with ID %d not found", AbilityIdOrName))
             return false
         end
     elseif type(AbilityIdOrName) == "string" then
-        AbilityData = API.GetABs_name(AbilityIdOrName, true)
+        AbilityData = abilityByName(AbilityIdOrName, true)
         if not AbilityData or AbilityData.id == 0 then
             self:Warn(string.format("[AbilityExists] Ability with name '%s' not found", AbilityIdOrName))
             return false
@@ -13191,13 +13735,13 @@ function Slib:CanCastAbility(AbilityIdOrName)
     
     -- Get ability data based on parameter type
     if type(AbilityIdOrName) == "number" then
-        AbilityData = API.GetABs_id(AbilityIdOrName)
+        AbilityData = abilityById(AbilityIdOrName)
         if not AbilityData or not AbilityData.enabled or AbilityData.id == 0 or AbilityData.cooldown_timer > 0 then
             self:Warn(string.format("[CanCastAbility] Ability with ID %d cannot be cast", AbilityIdOrName))
             return false
         end
     elseif type(AbilityIdOrName) == "string" then
-        AbilityData = API.GetABs_name(AbilityIdOrName, true)
+        AbilityData = abilityByName(AbilityIdOrName, true)
         if not AbilityData or not AbilityData.enabled or AbilityData.id == 0 or AbilityData.cooldown_timer > 0 then
             self:Warn(string.format("[CanCastAbility] Ability with name '%s' cannot be cast", AbilityIdOrName))
             return false
@@ -13265,14 +13809,14 @@ function Slib:Dive(X, Y, Z)
     self:Info(string.format("[Dive] Attempting to dive to coordinates (%d, %d, %d)", X, Y, Z))
     
     -- Check Bladed Dive ability
-    local BladedDive = API.GetABs_id(30331)
+    local BladedDive = abilityById(30331)
     if not BladedDive then
         self:Error("[Dive] Failed to get Bladed Dive ability info")
         return false
     end
     
     -- Check regular Dive ability
-    local RegularDive = API.GetABs_id(23714)
+    local RegularDive = abilityById(23714)
     if not RegularDive then
         self:Error("[Dive] Failed to get regular Dive ability info")
         return false
@@ -13333,9 +13877,13 @@ function Slib:UseAbilityById(AbilityId)
     end
     
     -- Get ability information
-    local Ability = API.GetABs_id(AbilityId)
+    local Ability = abilityById(AbilityId)
     
     -- Check if ability is available
+    if Ability == nil then
+        self:Error(string.format("[UseAbilityById] Failed to read ability %d", AbilityId))
+        return false
+    end
     if not Ability.enabled then
         self:Info(string.format("[UseAbilityById] Ability %d is currently disabled", AbilityId))
         return false
@@ -13374,7 +13922,7 @@ function Slib:UseAbilityByName(AbilityName, ExactMatch)
     end
     
     -- Get ability information using GetABs_name
-    local Ability = API.GetABs_name(AbilityName, ExactMatch)
+    local Ability = abilityByName(AbilityName, ExactMatch)
     
     if type(Ability) ~= "table" and type(Ability) ~= "userdata" then
         self:Error("[UseAbilityByName] Invalid ability data type: " .. type(Ability))
@@ -13423,7 +13971,7 @@ function Slib:MoveTo(X, Y, Z)
     end
     
     local LastWalkTarget = nil
-    local PlayerName = API.GetLocalPlayerName()
+    local PlayerName = safeLocalPlayerName()
     local StuckCheckCount = 0
     local LastPosition = nil
     local MaxStuckChecks = 10  -- Fail after 10 consecutive checks of no movement/position change
@@ -13442,7 +13990,7 @@ function Slib:MoveTo(X, Y, Z)
         end
         
         -- Get current player position
-        local CurrentPos = API.PlayerCoord()
+        local CurrentPos = safePlayerCoord()
         if not CurrentPos then
             self:Error("[MoveTo] Failed to get player coordinates")
             return false
@@ -13458,7 +14006,7 @@ function Slib:MoveTo(X, Y, Z)
         end
         
         -- Check if player is moving
-        local IsMoving = API.IsPlayerMoving_(PlayerName)
+        local IsMoving = safeIsPlayerMoving(PlayerName)
         
         -- Stuck detection - check if position hasn't changed and player isn't moving
         if LastPosition then
@@ -13479,8 +14027,8 @@ function Slib:MoveTo(X, Y, Z)
         -- Try dive/surge when player is moving to enhance movement speed
         if IsMoving then
                 -- Try dive first if available (bladed dive preferred over regular dive)
-                local BladedDive = API.GetABs_id(30331)
-                local RegularDive = API.GetABs_id(23714)
+                local BladedDive = abilityById(30331)
+                local RegularDive = abilityById(23714)
                 
                 local CanBladedDive = BladedDive and BladedDive.id ~= 0 and BladedDive.enabled and BladedDive.cooldown_timer < 1
                 local CanRegularDive = RegularDive and RegularDive.id ~= 0 and RegularDive.enabled and RegularDive.cooldown_timer < 1
@@ -13496,7 +14044,7 @@ function Slib:MoveTo(X, Y, Z)
                             local WalkDistance = math.random(15, 30)
                             if DistanceToTarget > WalkDistance then
                                 -- Calculate new intermediate walk point
-                                local NewPos = API.PlayerCoord()
+                                local NewPos = safePlayerCoord()
                                 if NewPos then
                                     local DirectionX = X - NewPos.x
                                     local DirectionY = Y - NewPos.y
@@ -13534,7 +14082,7 @@ function Slib:MoveTo(X, Y, Z)
                             local WalkDistance = math.random(15, 30)
                             if DistanceToTarget > WalkDistance then
                                 -- Calculate new intermediate walk point from new position
-                                local NewPos = API.PlayerCoord()
+                                local NewPos = safePlayerCoord()
                                 if NewPos then
                                     local NewDirectionX = X - NewPos.x
                                     local NewDirectionY = Y - NewPos.y
@@ -13557,7 +14105,7 @@ function Slib:MoveTo(X, Y, Z)
                 
                 -- Try surge if available, facing compatible direction, AND more than 10 tiles from destination
                 if DistanceToTarget > 10 then
-                    local Surge = API.GetABs_id(14233)
+                    local Surge = abilityById(14233)
                     local CanSurge = Surge and Surge.id ~= 0 and Surge.enabled and Surge.cooldown_timer < 1
                     
                     if CanSurge then
@@ -13628,7 +14176,7 @@ function Slib:MoveTo(X, Y, Z)
                                 self:RandomSleep(200, 400, "ms")  -- Short delay after surge
                                 -- Continue walking from new position toward destination
                                 local WalkDistance = math.random(15, 30)
-                                local NewPos = API.PlayerCoord()
+                                local NewPos = safePlayerCoord()
                                 if NewPos then
                                     local NewDistanceToTarget = math.sqrt((X - NewPos.x)^2 + (Y - NewPos.y)^2)
                                     if NewDistanceToTarget > WalkDistance then
@@ -13737,7 +14285,7 @@ function Slib:MemoryStrandTeleport()
 
     local MemStrandSlot = nil
     for I = 1, #self.Interfaces.CurrencyPouch do
-        local Interface = API.ScanForInterfaceTest2Get(true, self.Interfaces.CurrencyPouch[I])
+        local Interface = scanInterface(true, self.Interfaces.CurrencyPouch[I])
         if Interface and (type(Interface) == "table" or type(Interface) == "userdata") then
             for _, Item in pairs(Interface) do
                 if Item and Item.itemid1 and Item.itemid1 == 39486 then
@@ -14401,7 +14949,7 @@ function Slib:BuffUpKeep(BuffNames)
         return false
     end
 
-    local Buffs = API.Buffbar_GetAllIDs()
+    local Buffs = buffbarArray(false)
     if not Buffs then
         self:Warn("[BuffUpKeep] Failed to get buff bar information")
         return false

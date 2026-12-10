@@ -35,6 +35,16 @@ v1.1.0 - 28-07-2026
 local API = require("api")
 local Slib = require("slib")
 
+-- Wall-clock seconds. os.clock() measures CPU time in this client, which makes
+-- GUI scan timings and deferred execution lag behind real time under load.
+local function nowWall()
+    if type(API.SystemTime) == "function" then
+        local ok, ms = pcall(API.SystemTime)
+        if ok and type(ms) == "number" then return ms / 1000 end
+    end
+    return os.clock()
+end
+
 ClearRender()
 
 local VARBIT_MAX = 62000
@@ -97,7 +107,7 @@ local colors = {
 local function performInitialScan()
     state.isInitialScanning = true
     print("=== Starting full scan (this may take a moment) ===")
-    local t0 = os.clock()
+    local t0 = nowWall()
 
     -- Hoist to locals: avoids an API-table lookup on every native call
     local VB_FindPSettinOrder = API.VB_FindPSettinOrder
@@ -163,7 +173,7 @@ local function performInitialScan()
     end
 
     state.isInitialScanning = false
-    local elapsed = os.clock() - t0
+    local elapsed = nowWall() - t0
     state.statusText = string.format("Scan Complete in %.2fs. Ready.", elapsed)
     state.statusColor = colors.textGreen
     print(string.format("Initial Scan Complete in %.2fs - %d varbits (derived), %d/%d varps, %d/%d varcs",
@@ -190,7 +200,7 @@ end
 -- re-derived locally from their parent varp's cached value (no per-varbit call).
 local function updateValues()
     local count = 0
-    local now = os.clock()
+    local now = nowWall()
     local tick = 0
 
     local VB_FindPSettinOrder = API.VB_FindPSettinOrder
@@ -468,7 +478,7 @@ local function DrawControls()
         state.pendingAction = "update"
         -- schedule execution for 0.1 seconds (100ms) later
         -- This allows the UI to render the text BEFORE the freeze happens
-        state.executionTime = os.clock() + 0.1 
+        state.executionTime = nowWall() + 0.1
     end
     if ImGui.IsItemHovered() then 
         ImGui.SetTooltip("Refresh current values and detect changes") 
@@ -690,13 +700,13 @@ DrawImGui(Draw)
 state.statusText = "Scanning all varbits and varps..."
 state.statusColor = colors.textGold
 state.pendingAction = "scan"
-state.executionTime = os.clock() + 0.1 -- Small delay for initial scan too
+state.executionTime = nowWall() + 0.1 -- Small delay for initial scan too
 
 while API.Read_LoopyLoop() do
     
     -- CHECK 1: Is there an action pending?
     -- CHECK 2: Has enough time passed (0.1s) for the UI to redraw?
-    if state.pendingAction and os.clock() > state.executionTime then
+    if state.pendingAction and nowWall() > state.executionTime then
         
         if state.pendingAction == "scan" then
             state.varbits = {}

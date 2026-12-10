@@ -1,6 +1,6 @@
 # devexitylib
 
-Unified RuneScape 3 helper library for MemoryError bot scripts — everything lives under the `DX` namespace. Version 1.4.1.
+Unified RuneScape 3 helper library for MemoryError bot scripts — everything lives under the `DX` namespace. Version 1.4.2.
 
 Requires the bot-provided `api` module (`require("api")`) and client globals (`FFPOINT`, `Interact`, `Inventory`, ...). No API calls are made at load time, so it is safe to `require` at the top of any script.
 
@@ -316,7 +316,20 @@ Standalone developer utilities vendored under `tools/` — not part of the `DX` 
 
 ## Version
 
-`DX.VERSION` — currently `1.4.1`.
+`DX.VERSION` — currently `1.4.2`.
+
+### 1.4.2 — timing, scan-cache, and hardening pass
+
+- **Wall-clock waits**: all library timeouts/TTLs now use `API.SystemTime()` (falling back to `os.clock`) instead of CPU time; `QUEST:Sleep`, `SpectreUtils.Sleep`, and `Slib:Sleep` no longer busy-spin the Lua VM.
+- **Compatibility reload safety**: the `VB_FindPSettinOrder` VP→VC fallback is idempotent, so clearing `package.loaded` and re-requiring devexitylib cannot recursively wrap itself.
+- **`DX.Util.userdataToTable` infers vector indexing from endpoints first**, fixing loss of element 0 on zero-based `sol::vector` bindings.
+- **`DX.Scan` is bounded (`MAX_ENTRIES=256`)** and `firstNear` cache keys include the z-plane; `DX.Events` now reads inventory once per pump instead of twice.
+- **`DX.Wait.forCondition` evaluates hot conditions once per poll**, pcals them, and uses wall-clock deadlines; random-event scans in `DX.run` are throttled to 1 Hz. `DX.Walk.waitSettled` uses position deltas instead of the latched movement flag.
+- **Crash hardening** across interface state and lagged interface scans, prayer/spellbook varbits, ability-bar structs, chronicle attraction, Necro debuffs, bank PIN/space scans, deposit/collection/preset slots, instance options, GWD kill-count memory reads, player coordinate/stat reads, and equipment/inventory reads.
+- **Correctness fixes**: food fallback uses `GetAB_ids`; Elven shard uses the documented inventory-action arguments; chronicle scan passes the leaf quad to `ScanForInterfaceTest2Get2`; the legacy scan shim also accepts direct `InterfaceComp5` userdata; bank PIN digits are no longer printed.
+- **`DX.Bank` native-overlapping methods prefer the maintained client `Bank` class**; inventory/equipment reads use the maintained classes too, with vendored container/interface implementations retained as fallbacks. `DX.State:isChanneling` now keys on real inventory/XP progress and position-delta movement rather than first-sample or latched animation state.
+- `DX.Config` locates the first non-library caller by walking the Lua stack instead of relying on a fragile fixed stack level.
+- `tools/vb_scanner.lua` uses the same wall-clock timing fix for scan timing and deferred GUI actions.
 
 ### 1.4.1 — client API compat + area-loot path
 
