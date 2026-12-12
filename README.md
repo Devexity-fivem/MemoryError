@@ -2,7 +2,7 @@
 
 `devexitylib` is a unified Lua helper library for RuneScape 3 MemoryError scripts. It wraps the bot-provided client API in a single `DX` namespace with safer entity scans, wall-clock waits, state tracking, banking, inventory/equipment/perk/familiar helpers, walking, interfaces, sessions, GUI utilities, and compatibility shims for older scripts.
 
-Current release: **v1.5.0**
+Current release: **v1.5.1**
 
 Full module reference and examples: [Lua_Scripts/devexitylib/README.md](Lua_Scripts/devexitylib/README.md)
 

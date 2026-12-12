@@ -1,6 +1,6 @@
 # devexitylib
 
-Unified RuneScape 3 helper library for MemoryError bot scripts — everything lives under the `DX` namespace. Version 1.5.0.
+Unified RuneScape 3 helper library for MemoryError bot scripts — everything lives under the `DX` namespace. Version 1.5.1.
 
 Requires the bot-provided `api` module (`require("api")`) and client globals (`FFPOINT`, `Interact`, `Inventory`, `Equipment`, `Perks`, ...). No API calls are made at load time, so it is safe to `require` at the top of any script.
 
@@ -392,7 +392,11 @@ Standalone developer utilities vendored under `tools/` — not part of the `DX` 
 
 ## Version
 
-`DX.VERSION` — currently `1.5.0`.
+`DX.VERSION` — currently `1.5.1`.
+
+### 1.5.1 — legacy API compatibility shims
+
+- **Added legacy client-API compatibility shims** for names removed by newer `api.lua` builds: `API.InvItemcount_1`, `API.InvItemcount_2`, `API.CheckInvStuff3`, `API.Invfreecount_`, `API.InvStackSize`, `API.Math_DistanceW`, and `API.DoAction_Surge_Tile`. They are guarded fallbacks over the maintained `Inventory` class and `DoAction_Surge_Tile2`; new scripts should prefer `DX.Inventory`, `DX.Walk`, and `DX.Ability` directly.
 
 ### 1.5.0 — maintained inventory, equipment, perk, and familiar wrappers
 

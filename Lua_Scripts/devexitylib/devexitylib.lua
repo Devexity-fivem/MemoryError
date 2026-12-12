@@ -2,7 +2,7 @@
 #Script Name:   <devexitylib.lua>
 # Description:  <Unified RS3 helper library: utilities, waits, state, interfaces, entities, walking, dialog, sessions, GUI, prayers, necromancy, lodestones, bank, herblore, vendored Spectre libs and data tables>
 # Autor:        <Devexity>
-# Version:      <1.5.0>
+# Version:      <1.5.1>
 # Datum:        <2026.12.11>
 
 CREDITS — code in this file from other authors (see each SECTION header):
@@ -80,6 +80,86 @@ if API.CheckInvStuff0 == nil then
         return Inventory:Contains(item_id) == true
     end
 end
+
+-- Legacy inventory helpers removed from newer api.lua builds. These are small
+-- compatibility shims over the maintained Inventory class, not preferred API.
+local function legacyInventoryCall(method, ...)
+    if Inventory == nil then return nil end
+    local fn = Inventory[method]
+    if type(fn) ~= "function" then return nil end
+    local ok, result = pcall(fn, Inventory, ...)
+    if ok then return result end
+    return nil
+end
+
+local function legacyInventoryCount(item)
+    local count = legacyInventoryCall("GetItemAmount", item)
+    if tonumber(count) then return tonumber(count) end
+    if legacyInventoryCall("Contains", item) == true then return 1 end
+    return 0
+end
+
+if API.InvItemcount_1 == nil then
+    -- Total quantity of one item id/name in the backpack.
+    API.InvItemcount_1 = function(item)
+        return legacyInventoryCount(item)
+    end
+end
+if API.InvItemcount_2 == nil then
+    -- Total quantities for an array of item ids/names, returned by array index.
+    API.InvItemcount_2 = function(items)
+        local out = {}
+        if type(items) ~= "table" then items = { items } end
+        for i, item in ipairs(items) do
+            out[i] = legacyInventoryCount(item)
+        end
+        return out
+    end
+end
+if API.CheckInvStuff3 == nil then
+    -- Old scripts expect a parallel array of 1/0 presence flags.
+    API.CheckInvStuff3 = function(items)
+        local out = {}
+        if type(items) ~= "table" then items = { items } end
+        for i, item in ipairs(items) do
+            out[i] = legacyInventoryCount(item) > 0 and 1 or 0
+        end
+        return out
+    end
+end
+if API.Invfreecount_ == nil then
+    API.Invfreecount_ = function()
+        local count = legacyInventoryCall("FreeSpaces")
+        if tonumber(count) then return tonumber(count) end
+        return tonumber(legacyInventoryCall("Invfreecount")) or 0
+    end
+end
+if API.InvStackSize == nil then
+    API.InvStackSize = function(item)
+        local count = legacyInventoryCall("InvStackSize", item)
+        if tonumber(count) then return tonumber(count) end
+        return legacyInventoryCount(item)
+    end
+end
+if API.Math_DistanceW == nil then
+    API.Math_DistanceW = function(a, b)
+        if a == nil or b == nil then return math.huge end
+        local ax, ay, bx, by = tonumber(a.x), tonumber(a.y), tonumber(b.x), tonumber(b.y)
+        if not (ax and ay and bx and by) then return math.huge end
+        return math.sqrt((ax - bx) ^ 2 + (ay - by) ^ 2)
+    end
+end
+if API.DoAction_Surge_Tile == nil and type(API.DoAction_Surge_Tile2) == "function" then
+    -- Surge2 adds a free-tile rescue radius; 1 is the safest legacy equivalent.
+    API.DoAction_Surge_Tile = function(tile)
+        local target = tile
+        local x, y, z = tile and tile.x, tile and tile.y, tile and tile.z
+        if x and y and type(FFPOINT) ~= "nil" and type(FFPOINT.new) == "function" then
+            target = FFPOINT.new(x, y, z or 0)
+        end
+        return API.DoAction_Surge_Tile2(target, 1)
+    end
+end
 if API.ChatGetMessages == nil then
     -- No replacement exists; GatherEvents_chat_check is destructive/shared.
     -- Degrade CheckNPCMessagesRecent to "no match" instead of crashing.
@@ -109,7 +189,7 @@ end
 
 local DX = {}
 
-DX.VERSION = "1.5.0"
+DX.VERSION = "1.5.1"
 DX.API = API
 
 math.randomseed(os.time())
