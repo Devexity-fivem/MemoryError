@@ -2,8 +2,8 @@
 #Script Name:   <devexitylib.lua>
 # Description:  <Unified RS3 helper library: utilities, waits, state, interfaces, entities, walking, dialog, sessions, GUI, prayers, necromancy, lodestones, bank, herblore, vendored Spectre libs and data tables>
 # Autor:        <Devexity>
-# Version:      <1.4.2>
-# Datum:        <2026.11.23>
+# Version:      <1.5.0>
+# Datum:        <2026.12.11>
 
 CREDITS — code in this file from other authors (see each SECTION header):
 
@@ -109,7 +109,7 @@ end
 
 local DX = {}
 
-DX.VERSION = "1.4.2"
+DX.VERSION = "1.5.0"
 DX.API = API
 
 math.randomseed(os.time())
@@ -1965,6 +1965,385 @@ function DX.Interface.loadActionBar(n)
     return API.DoAction_Interface(0xffffffff, 0xffffffff, selected.id, 1430, selected.number, -1, selected.offset)
 end
 
+----------------------------------------------------------------------------------------------------
+--# SECTION: DX.Inventory / DX.Equipment / DX.Perks — maintained client-class wrappers
+-- These wrap the current client's high-level Inventory, Equipment and Perks
+-- classes with pcall guards and userdata normalization. Named item actions are
+-- resolved by the client from the item cache, avoiding hard-coded option ids.
+----------------------------------------------------------------------------------------------------
+
+local function callClassMethod(obj, method, ...)
+    if obj == nil then return nil end
+    local ok, result = pcall(function(...)
+        local fn = obj[method]
+        if type(fn) ~= "function" then return nil end
+        return fn(obj, ...)
+    end, ...)
+    if ok then return result end
+    return nil
+end
+
+local function normalizedClassArray(value)
+    if type(value) == "table" then return value end
+    local arr = stateToTable(value)
+    return type(arr) == "table" and arr or {}
+end
+
+DX.Inventory = {}
+
+---@return boolean
+function DX.Inventory.isOpen()
+    return callClassMethod(Inventory, "IsOpen") == true
+end
+
+---@return boolean
+function DX.Inventory.isFull()
+    return callClassMethod(Inventory, "IsFull") == true
+end
+
+---@return boolean
+function DX.Inventory.isEmpty()
+    return callClassMethod(Inventory, "IsEmpty") == true
+end
+
+---@return number free slots, -1 on read failure
+function DX.Inventory.freeSpaces()
+    local count = callClassMethod(Inventory, "FreeSpaces")
+    if tonumber(count) then return tonumber(count) end
+    count = callClassMethod(Inventory, "Invfreecount")
+    return tonumber(count) or -1
+end
+
+---@param item number|string|table
+---@return boolean
+function DX.Inventory.contains(item)
+    return callClassMethod(Inventory, "Contains", item) == true
+end
+
+---@param items table
+---@return boolean
+function DX.Inventory.containsAll(items)
+    local result = callClassMethod(Inventory, "ContainsAll", items)
+    if result ~= nil then return result == true end
+    for _, item in ipairs(items or {}) do
+        if not DX.Inventory.contains(item) then return false end
+    end
+    return true
+end
+
+---@param items table
+---@return boolean
+function DX.Inventory.containsAny(items)
+    local result = callClassMethod(Inventory, "ContainsAny", items)
+    if result ~= nil then return result == true end
+    for _, item in ipairs(items or {}) do
+        if DX.Inventory.contains(item) then return true end
+    end
+    return false
+end
+
+---@return table InventoryItem[] normalized to a Lua array; empty on read failure
+function DX.Inventory.items()
+    return normalizedClassArray(callClassMethod(Inventory, "GetItems"))
+end
+
+---@param item number|string
+---@return table InventoryItem[] matching items; empty when absent or unreadable
+function DX.Inventory.get(item)
+    return normalizedClassArray(callClassMethod(Inventory, "GetItem", item))
+end
+
+---@param item number|string
+---@return table|nil first matching InventoryItem
+function DX.Inventory.first(item)
+    local items = DX.Inventory.get(item)
+    return items[1] or items[0]
+end
+
+---@param item number|string|table item id/name, item object, or list of ids/names
+---@return number total quantity, 0 when absent/unreadable
+function DX.Inventory.count(item)
+    if type(item) == "table" and (item.id or item.item_id) then
+        item = item.id or item.item_id
+    end
+    if type(item) == "table" then
+        local total = 0
+        for _, entry in ipairs(item) do
+            total = total + DX.Inventory.count(entry)
+        end
+        return total
+    end
+    local count = callClassMethod(Inventory, "GetItemAmount", item)
+    if tonumber(count) then return tonumber(count) end
+    if type(item) == "number" then
+        local stateCount = DX.State.itemCount(item)
+        return stateCount >= 0 and stateCount or 0
+    end
+    return 0
+end
+
+---Perform a named inventory action resolved from the item cache ("Fill", "Eat", "Drop", ...).
+---@param item number|string item id or exact name
+---@param action string option text, or numeric option id as a string fallback
+---@return boolean
+function DX.Inventory.action(item, action)
+    if type(action) ~= "string" or action == "" then return false end
+    return callClassMethod(Inventory, "DoActionItem", item, action) == true
+end
+
+---Perform a raw inventory action when the numeric action/offset are already known.
+---@param item number|string
+---@param action number
+---@param offset number|string
+---@return boolean
+function DX.Inventory.rawAction(item, action, offset)
+    if type(action) ~= "number" or offset == nil then return false end
+    return callClassMethod(Inventory, "DoAction", item, action, offset) == true
+end
+
+---@param item number|string
+---@return boolean
+function DX.Inventory.eat(item)
+    return callClassMethod(Inventory, "Eat", item) == true
+end
+
+---@param item number|string
+---@return boolean
+function DX.Inventory.use(item)
+    return callClassMethod(Inventory, "Use", item) == true
+end
+
+---@param item number|string
+---@return boolean
+function DX.Inventory.rub(item)
+    return callClassMethod(Inventory, "Rub", item) == true
+end
+
+---@param item number|string
+---@return boolean
+function DX.Inventory.equip(item)
+    return callClassMethod(Inventory, "Equip", item) == true
+end
+
+---@param item number|string
+---@return boolean
+function DX.Inventory.drop(item)
+    return callClassMethod(Inventory, "Drop", item) == true
+end
+
+---@param item number|string
+---@return boolean
+function DX.Inventory.note(item)
+    return callClassMethod(Inventory, "NoteItem", item) == true
+end
+
+---@param source number|string
+---@param target number|string
+---@return boolean
+function DX.Inventory.useOn(source, target)
+    return callClassMethod(Inventory, "UseItemOnItem", source, target) == true
+end
+
+---@return boolean true if any unnoted food with a positive healing value is held
+function DX.Inventory.hasFood()
+    return callClassMethod(Inventory, "HasFood") == true
+end
+
+DX.Equipment = {}
+
+local EQUIPMENT_SLOT_GETTERS = {
+    head = "GetHelm", helm = "GetHelm", helmet = "GetHelm",
+    cape = "GetCape",
+    neck = "GetNeck", amulet = "GetNeck",
+    mainhand = "GetMainhand", weapon = "GetMainhand",
+    body = "GetBody", chest = "GetBody", torso = "GetBody",
+    offhand = "GetOffhand", shield = "GetOffhand",
+    bottom = "GetBottom", legs = "GetBottom",
+    gloves = "GetGloves", hands = "GetGloves",
+    boots = "GetBoots", feet = "GetBoots",
+    ring = "GetRing",
+    ammo = "GetAmmo", ammunition = "GetAmmo", quiver = "GetAmmo",
+    aura = "GetAura",
+    pocket = "GetPocket",
+}
+
+---@return boolean
+function DX.Equipment.isOpen()
+    return callClassMethod(Equipment, "IsOpen") == true
+end
+
+---@return boolean
+function DX.Equipment.open()
+    return callClassMethod(Equipment, "OpenInterface") == true
+end
+
+---@param item number|string|table
+---@return boolean
+function DX.Equipment.contains(item)
+    return callClassMethod(Equipment, "Contains", item) == true
+end
+
+---@param items table
+---@return boolean
+function DX.Equipment.containsAny(items)
+    return callClassMethod(Equipment, "ContainsAny", items) == true
+end
+
+---@return table EquipmentItem[] normalized to a Lua array; empty on read failure
+function DX.Equipment.items()
+    return normalizedClassArray(callClassMethod(Equipment, "GetItems"))
+end
+
+---Get an equipped item by ESlot number or common slot name.
+---@param slot number|string ESlot value or name such as "head", "mainhand", "pocket"
+---@return table|nil EquipmentItem
+function DX.Equipment.get(slot)
+    if type(slot) == "number" then
+        return callClassMethod(Equipment, "GetSlotData", slot)
+    end
+    local key = string.lower(tostring(slot or "")):gsub("[%s_%-]+", "")
+    local method = EQUIPMENT_SLOT_GETTERS[key]
+    if method == nil then return nil end
+    return callClassMethod(Equipment, method)
+end
+
+---@param slot number|string ESlot value or common slot name
+---@return number item id, -1 when empty/unreadable
+function DX.Equipment.id(slot)
+    if type(slot) == "number" then
+        local id = callClassMethod(Equipment, "GetItemID", slot)
+        if tonumber(id) then return tonumber(id) end
+    end
+    local item = DX.Equipment.get(slot)
+    if item == nil then return -1 end
+    local ok, id = pcall(function() return item.id or item.item_id end)
+    return (ok and tonumber(id)) or -1
+end
+
+---@param slot number|string ESlot value or common slot name
+---@return number item xp, -1 when empty/unreadable
+function DX.Equipment.xp(slot)
+    if type(slot) == "number" then
+        local xp = callClassMethod(Equipment, "GetItemXp", slot)
+        if tonumber(xp) then return tonumber(xp) end
+    end
+    local item = DX.Equipment.get(slot)
+    if item == nil then return -1 end
+    local ok, xp = pcall(function() return item.xp or item.item_xp end)
+    return (ok and tonumber(xp)) or -1
+end
+
+---Perform a named worn-item action resolved from the item cache ("Remove", "Activate", ...).
+---@param item number|string equipped item id or exact name
+---@param action string worn-option text
+---@return boolean
+function DX.Equipment.action(item, action)
+    if type(action) ~= "string" or action == "" then return false end
+    return callClassMethod(Equipment, "DoActionItem", item, action) == true
+end
+
+---Perform a raw equipment action when the numeric action id is already known.
+---@param item number|string
+---@param action number
+---@return boolean
+function DX.Equipment.rawAction(item, action)
+    if type(action) ~= "number" then return false end
+    return callClassMethod(Equipment, "DoAction", item, action) == true
+end
+
+---@param item number|string
+---@return boolean
+function DX.Equipment.unequip(item)
+    return callClassMethod(Equipment, "Unequip", item) == true
+end
+
+DX.Perks = {}
+
+---@return table AugmentedItem[] augmented items in equipment and inventory
+function DX.Perks.allItems()
+    return normalizedClassArray(callClassMethod(Perks, "GetAllAugmentedItems"))
+end
+
+---@return table AugmentedItem[] augmented equipped items
+function DX.Perks.equipmentItems()
+    return normalizedClassArray(callClassMethod(Perks, "GetEquipmentPerks"))
+end
+
+---@return table AugmentedItem[] augmented inventory items
+function DX.Perks.inventoryItems()
+    return normalizedClassArray(callClassMethod(Perks, "GetInventoryPerks"))
+end
+
+---@param perk number|string perk id or exact name
+---@return boolean
+function DX.Perks.isEquipped(perk)
+    return callClassMethod(Perks, "IsPerkEquipped", perk) == true
+end
+
+---@param perk number|string perk id or exact name
+---@return boolean
+function DX.Perks.isInInventory(perk)
+    return callClassMethod(Perks, "IsPerkInInventory", perk) == true
+end
+
+---@return table PerkInfo[]
+function DX.Perks.mainhand()
+    return normalizedClassArray(callClassMethod(Perks, "GetMainHandPerks"))
+end
+
+---@return table PerkInfo[]
+function DX.Perks.offhand()
+    return normalizedClassArray(callClassMethod(Perks, "GetOffHandPerks"))
+end
+
+---@return table PerkInfo[]
+function DX.Perks.chest()
+    return normalizedClassArray(callClassMethod(Perks, "GetChestPerks"))
+end
+
+---@return table PerkInfo[]
+function DX.Perks.legs()
+    return normalizedClassArray(callClassMethod(Perks, "GetLegsPerks"))
+end
+
+---@param slot number equipment/inventory slot understood by the client Perks class
+---@param fromEquipment boolean|nil default true
+---@return table|nil AugmentedItem
+function DX.Perks.itemInSlot(slot, fromEquipment)
+    if fromEquipment == nil then fromEquipment = true end
+    return callClassMethod(Perks, "GetAugmentedItemFromSlot", slot, fromEquipment)
+end
+
+---@param slot number
+---@param fromEquipment boolean|nil default true
+---@return number item xp, -1 on read failure
+function DX.Perks.itemXp(slot, fromEquipment)
+    if fromEquipment == nil then fromEquipment = true end
+    local xp = callClassMethod(Perks, "GetItemExpFromSlot", slot, fromEquipment)
+    return tonumber(xp) or -1
+end
+
+---@param itemXp number
+---@return number item level, -1 on read failure or unsupported client
+function DX.Perks.itemLevel(itemXp)
+    local level = callClassMethod(Perks, "GetItemLevel", itemXp)
+    return tonumber(level) or -1
+end
+
+---@param perk number|string perk id or exact name
+---@return table AugmentedItem[] items containing the perk
+function DX.Perks.findItems(perk)
+    return normalizedClassArray(callClassMethod(Perks, "FindItemsWithPerk", perk))
+end
+
+---@param perkName string
+---@return number perk id, -1 when not found/unreadable
+function DX.Perks.id(perkName)
+    if type(perkName) == "number" then return perkName end
+    local id = callClassMethod(Perks, "GetPerkIdByName", perkName)
+    return tonumber(id) or -1
+end
+
 DX.Player = {}
 
 ---@param coord FFPOINT
@@ -2719,6 +3098,109 @@ function DX.Necro.aoe()
 end
 
 DX.Summoning = {}
+
+---@return boolean true if any familiar is summoned
+function DX.Summoning.hasFamiliar()
+    return callClassMethod(Familiars, "HasFamiliar") == true
+        or callClassMethod(Familiars, "HasFamiliar2") == true
+end
+
+---@return boolean true if the summoned familiar is a beast of burden
+function DX.Summoning.hasBOB()
+    return callClassMethod(Familiars, "HasFamiliarBOB") == true
+end
+
+---@return string familiar name, empty when none/unreadable
+function DX.Summoning.familiarName()
+    return callClassMethod(Familiars, "GetName") or ""
+end
+
+---@return number seconds remaining, in the client's 30-second chunks; 0 when none/unreadable
+function DX.Summoning.familiarSecondsLeft()
+    return tonumber(callClassMethod(Familiars, "GetTimeRemaining")) or 0
+end
+
+---@return boolean true if a renewal pouch for the active familiar is in inventory
+function DX.Summoning.canRenew()
+    return callClassMethod(Familiars, "CanRenew") == true
+end
+
+---@return number familiar special-move points remaining, -1 on read failure
+function DX.Summoning.spellPoints()
+    return tonumber(callClassMethod(Familiars, "GetSpellPoints")) or -1
+end
+
+---@return number summoning points remaining, -1 on read failure
+function DX.Summoning.points()
+    return tonumber(callClassMethod(Familiars, "GetSummoningPoints")) or -1
+end
+
+---@return number summoning level, -1 on read failure
+function DX.Summoning.level()
+    return tonumber(callClassMethod(Familiars, "GetSummoningLevel")) or -1
+end
+
+---@return number familiar current health, -1 on read failure
+function DX.Summoning.health()
+    return tonumber(callClassMethod(Familiars, "GetHealth")) or -1
+end
+
+---@return number familiar maximum health, -1 on read failure
+function DX.Summoning.healthMax()
+    return tonumber(callClassMethod(Familiars, "GetHealthMax")) or -1
+end
+
+---@return number free beast-of-burden storage slots reported by the client, -1 on read failure
+function DX.Summoning.storageFree()
+    return tonumber(callClassMethod(Familiars, "Storage_FreeAm")) or -1
+end
+
+---@return table stored item ids normalized to a Lua array; empty on read failure
+function DX.Summoning.storageItems()
+    return normalizedClassArray(callClassMethod(Familiars, "Storage_List"))
+end
+
+---@param item number item id
+---@return boolean
+function DX.Summoning.storageContains(item)
+    return callClassMethod(Familiars, "Storage_Contains", item) == true
+end
+
+---@return boolean
+function DX.Summoning.isTabOpen()
+    return callClassMethod(Familiars, "FamiliarTabOpen") == true
+end
+
+---@return boolean
+function DX.Summoning.isStorageOpen()
+    return callClassMethod(Familiars, "Storage_InterfaceOpen") == true
+end
+
+---@return boolean
+function DX.Summoning.castSpecial()
+    return callClassMethod(Familiars, "CastSpecialAttack") == true
+end
+
+---@return boolean
+function DX.Summoning.openStorage()
+    return callClassMethod(Familiars, "SwitchToStorage") == true
+end
+
+---@return boolean
+function DX.Summoning.giveAll()
+    return callClassMethod(Familiars, "GiveAllBurden") == true
+end
+
+---@return boolean
+function DX.Summoning.takeAll()
+    return callClassMethod(Familiars, "TakeAllBurden") == true
+end
+
+---@param item number item id
+---@return boolean
+function DX.Summoning.take(item)
+    return callClassMethod(Familiars, "Storage_InterfaceTake", item) == true
+end
 
 ---@return number minutes left on the familiar
 function DX.Summoning.familiarMinutesLeft()

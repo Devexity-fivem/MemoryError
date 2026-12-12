@@ -1,8 +1,8 @@
 # devexitylib
 
-Unified RuneScape 3 helper library for MemoryError bot scripts — everything lives under the `DX` namespace. Version 1.4.2.
+Unified RuneScape 3 helper library for MemoryError bot scripts — everything lives under the `DX` namespace. Version 1.5.0.
 
-Requires the bot-provided `api` module (`require("api")`) and client globals (`FFPOINT`, `Interact`, `Inventory`, ...). No API calls are made at load time, so it is safe to `require` at the top of any script.
+Requires the bot-provided `api` module (`require("api")`) and client globals (`FFPOINT`, `Interact`, `Inventory`, `Equipment`, `Perks`, ...). No API calls are made at load time, so it is safe to `require` at the top of any script.
 
 ## Install
 
@@ -79,13 +79,16 @@ end, { consoleFile = "miner_console.txt" })
 | `DX.Wait` | `sleep`, `randomSleep`, `forCondition`, `ticks`, `forAnimation`, `forCoords` |
 | `DX.State` | `itemCount`, `objectsPresent`, `newTracker` — progress/channel detection; tracker methods `sample`, `idleSec`, `isActive`, `isChanneling`, `waitForProgress` |
 | `DX.Interface` | `isWorldSelectionOpen`, `isCraftingOpen`, `isChooseOptionOpen`, `isCookingOpen`, `isSmeltingOpen`, `isTeleportSeedOpen`, `isNoneOpen`, `openInventory`, `openLootWindow`, `lootAll`, `loadActionBar` |
+| `DX.Inventory` | Maintained inventory-class wrappers: `isOpen`, `isFull`, `isEmpty`, `freeSpaces`, `contains`, `containsAll`, `containsAny`, `items`, `get`, `first`, `count`, named `action`, `rawAction`, `eat`, `use`, `rub`, `equip`, `drop`, `note`, `useOn`, `hasFood` |
+| `DX.Equipment` | Maintained equipment-class wrappers: `isOpen`, `open`, `contains`, `containsAny`, `items`, `get(slot)`, `id(slot)`, `xp(slot)`, named `action`, `rawAction`, `unequip` |
+| `DX.Perks` | Augmented-item/perk reads: `allItems`, `equipmentItems`, `inventoryItems`, `isEquipped`, `isInInventory`, `mainhand`, `offhand`, `chest`, `legs`, `itemInSlot`, `itemXp`, `itemLevel`, `findItems`, `id` |
 | `DX.Player` | `coordInArea`, `inArea`, `inRect`, `hasTarget`, `targetId`, `isTargeting`, `isTargetingId`, `waitForTarget`, `waitForTargetId`, `moveAndAttack`, `isAuraActive` |
 | `DX.Ability` | `get`, `isReady`, `use`, `useSpecial`, `canUse`, `anyQueued`, `isQueued`, `canQueue`, `surge`, `dive` |
 | `DX.Prayer` | `isTabOpen`, `toggleTab`, `usingNormal`, `usingCurses`, `isActive`, `isSoulSplit`, `isDeflectMelee`, `isDeflectMagic`, `isDeflectRanged`, `isDeflectNecro`, `activate`, `deactivate`, `flick`, `restore`, `hasChronicleAttraction`, `isChronicleAttractionActive` |
 | `DX.Magic` | `isNormal`/`isAncient`/`isLunar`, `highAlch`, `disassemble` |
 | `DX.Consumables` | `eat`, `isOverloaded`, `drinkOverload`, `drink`, `hasItems` |
 | `DX.Necro` | `necrosisStacks`, `soulStacks`, `conjuresAlive`, `inLivingDeath`, `canUseSpec`, `livingDeathRotation`, `bestAbility`, `bestAbilityNoUltimates`, `revoSupport`, `aoe` |
-| `DX.Summoning` | `familiarMinutesLeft`, `renewAtWarRetreat` |
+| `DX.Summoning` | Familiar state/storage wrappers: `hasFamiliar`, `hasBOB`, `familiarName`, `familiarSecondsLeft`, `canRenew`, `spellPoints`, `points`, `level`, `health`, `healthMax`, `storageFree`, `storageItems`, `storageContains`, `isTabOpen`, `isStorageOpen`, `castSpecial`, `openStorage`, `giveAll`, `takeAll`, `take`; legacy helpers `familiarMinutesLeft`, `renewAtWarRetreat` |
 | `DX.WarRetreat` | `isAt`, `teleport`, `prepare` |
 | `DX.Skilling` | `oreBoxCount`, `runeCount`, `noteItem` |
 | `DX.Lodestone` | `teleport(lode)`, `isAt(lode)` + prebuilt lodestones (`FALADOR`, `LUMBRIDGE`, `WENDLEWICK`, `UM`, ...) |
@@ -148,6 +151,40 @@ DX.Ground.takeDirect(item, DX.Act.TAKE)                -- direct Take on a found
 ```
 
 Ground items report an empty `Action` string — `DX.Ground.*` uses the non-action-filtered scan for this reason; don't swap in `GetAllObjArrayInteract`-style scans for ground items.
+
+### Inventory, equipment, perks, and familiars
+
+```lua
+-- Named inventory options are resolved from the client item cache.
+DX.Inventory.action(54913, "Fill")          -- Elder wood box -> Fill
+DX.Inventory.action("Shark", "Eat")
+DX.Inventory.useOn(vialId, herbId)          -- Use one inventory item on another
+local free = DX.Inventory.freeSpaces()
+local logs = DX.Inventory.count("Elder logs")
+
+-- Worn options use the same named-action idea for equipped items.
+DX.Equipment.action(54891, "Activate")      -- augmented imcando hatchet, for example
+DX.Equipment.unequip("Luck of the Dwarves")
+local mainhandId = DX.Equipment.id("mainhand")
+local pocket = DX.Equipment.get("pocket")
+
+-- Read invention perks without hand-scanning containers/interfaces.
+if DX.Perks.isEquipped("Honed") then
+    -- perk is on any equipped augmented item
+end
+for _, item in ipairs(DX.Perks.findItems("Mobile")) do
+    print(item.itemName, item.itemLevel)
+end
+
+-- Familiar state and beast-of-burden storage.
+if DX.Summoning.hasBOB() and DX.Summoning.storageFree() > 0 then
+    DX.Summoning.openStorage()
+    DX.Summoning.giveAll()
+end
+print(DX.Summoning.familiarName(), DX.Summoning.familiarSecondsLeft())
+```
+
+`DX.Inventory.action` and `DX.Equipment.action` return `false` when the item or named option is unavailable. Inventory actions accept the option text (`"Fill"`, `"Eat"`, `"Drop"`, ...) and, where the client supports it, a numeric option id as a string fallback. These wrappers are dot-call (`DX.Inventory.action(...)`), even though the underlying client classes use colon methods.
 
 ### Combat — `DX.Ability`, `DX.Prayer`, `DX.Consumables`, `DX.Necro`
 
@@ -353,7 +390,14 @@ Standalone developer utilities vendored under `tools/` — not part of the `DX` 
 
 ## Version
 
-`DX.VERSION` — currently `1.4.2`.
+`DX.VERSION` — currently `1.5.0`.
+
+### 1.5.0 — maintained inventory, equipment, perk, and familiar wrappers
+
+- **Added `DX.Inventory`**: guarded wrappers around the maintained client `Inventory` class, including inventory state/counts, normalized item arrays, `useOn`, `hasFood`, raw actions, and named cache-resolved actions such as `DX.Inventory.action(54913, "Fill")`.
+- **Added `DX.Equipment`**: guarded wrappers around the maintained client `Equipment` class, including normalized equipped-item arrays, common slot-name lookups (`"mainhand"`, `"pocket"`, ...), item ids/xp, unequip, raw actions, and named worn-item actions such as `DX.Equipment.action(item, "Activate")`.
+- **Added `DX.Perks`**: read-only invention helper for augmented items and perks, including equipped/inventory perk checks, item perk lists, item xp/level reads, perk-id lookup, and finding items containing a perk.
+- **Expanded `DX.Summoning`**: guarded wrappers for the maintained `Familiars` client class, covering familiar state, time/health/points, beast-of-burden storage reads, and explicit storage/special-attack actions.
 
 ### 1.4.2 — timing, scan-cache, and hardening pass
 
