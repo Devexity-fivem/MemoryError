@@ -33,3 +33,19 @@ monitor/
 
 # Junk
 nul
+
+# Internal agent notes (kept locally, not published)
+AGENTS.md
+
+# Private local scripts: publish only devexitylib and intentional compatibility shims.
+# New files under Lua_Scripts are private by default unless explicitly whitelisted here.
+Lua_Scripts/*
+!Lua_Scripts/devexitylib/
+!Lua_Scripts/devexitylib.lua
+!Lua_Scripts/bank.lua
+!Lua_Scripts/lodestones.lua
+!Lua_Scripts/potionrecipes.lua
+!Lua_Scripts/quest.lua
+!Lua_Scripts/slib.lua
+!Lua_Scripts/spectre.lua
+!Lua_Scripts/utils.lua

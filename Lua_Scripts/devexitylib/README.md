@@ -380,6 +380,8 @@ Vendored components — original authors, repos and versions:
 
 All other `DX.*` modules are original Devexity work. Vendored sections stay as close to upstream as practical; section headers record provenance and major local fixes, while release-level hardening is summarized in the changelog below.
 
+Original Devexity code and the MIT-licensed Spectre011 components are distributed under the repository's [MIT License](../../LICENSE). Sonson's Player Manager upstream repository does not currently declare a license; that vendored component remains subject to its author's terms.
+
 ## Tools
 
 Standalone developer utilities vendored under `tools/` — not part of the `DX` namespace, run them as scripts:
