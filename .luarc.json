@@ -25,6 +25,7 @@
         "Bank",
         "Equipment",
         "Interact",
-        "Familiars"
+        "Familiars",
+        "Perks"
     ]
 }
