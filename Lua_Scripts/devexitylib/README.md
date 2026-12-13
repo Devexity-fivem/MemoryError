@@ -37,27 +37,34 @@ local LOOT = { 453 }                -- ground item ids
 
 local session = DX.Session.new({ "MINING" })
 
-DX.run(function()
-    -- 1. interact with the nearest matching object
-    if not DX.State.objectsPresent(ROCK, 8, { 0 }) then
-        DX.Walk.navigate(FFPOINT.new(3289, 3304, 0))     -- long-range walk
-        return
-    end
-    if DX.Objects.interact(ROCK, { op = DX.Act.OBJ_OP1, maxdist = 8 }) then
-        session:bump("rock clicks")
-    end
-    DX.Wait.ticks(1)
+-- Script Manager detects the literal Read_LoopyLoop loop. DX.run owns the
+-- real loop; this outer wrapper executes DX.run once and then exits.
+while (API.Read_LoopyLoop()) do
+    DX.run(function()
+        -- 1. interact with the nearest matching object
+        if not DX.State.objectsPresent(ROCK, 8, { 0 }) then
+            DX.Walk.navigate(FFPOINT.new(3289, 3304, 0))     -- long-range walk
+            return
+        end
+        if DX.Objects.interact(ROCK, { op = DX.Act.OBJ_OP1, maxdist = 8 }) then
+            session:bump("rock clicks")
+        end
+        DX.Wait.ticks(1)
 
-    -- 2. survival + looting
-    DX.Consumables.eat(DX.Data.Food, 50)
-    DX.Ground.loot({ ids = LOOT, maxdist = 10, radius = 10 })
+        -- 2. survival + looting
+        DX.Consumables.eat(DX.Data.Food, 50)
+        DX.Ground.loot({ ids = LOOT, maxdist = 10, radius = 10 })
 
-    -- 3. report
-    print(string.format("XP/hr: %.0f | rock clicks: %d", session:xpHr("MINING"), session:count("rock clicks")))
-end, { consoleFile = "miner_console.txt" })
+        -- 3. report
+        print(string.format("XP/hr: %.0f | rock clicks: %d", session:xpHr("MINING"), session:count("rock clicks")))
+    end, { consoleFile = "miner_console.txt" })
+    break
+end
 ```
 
 `DX.run` owns the main loop: it checks login/lobby state every iteration, periodically checks the known random-event NPC set, `pcall`-guards your step (an error logs and continues instead of killing the script), and periodically saves the console. Your function is one **loop step** — keep it short and non-blocking; use `DX.Wait` for deliberate pauses.
+
+MemoryError's Script Manager classifies files by the literal text `while (API.Read_LoopyLoop()) do`; a file containing only `DX.run(...)` is treated as a helper module and hidden. Keep that outer one-shot loop in standalone scripts even though `DX.run` performs the actual looping.
 
 ## Conventions worth knowing once
 
@@ -66,6 +73,7 @@ end, { consoleFile = "miner_console.txt" })
 - **Actions** are `{ action, route }` pairs in `DX.Act` — verified menu slots (`DX.Act.OBJ_OP1`, `DX.Act.NPC_ATTACK`, `DX.Act.TAKE`, ...). Pass as `op`: `DX.Objects.interact(id, { op = DX.Act.OBJ_OP2 })`. If you need a custom pair, pass `action`/`route` explicitly or sniff the right one with the client's DoAction debug.
 - **Distances are tiles.** `find`/`present` scans default to 25 tiles, while interact wrappers default to 50. Always pass a smaller sane value; scanning is the expensive part of a loop.
 - **`sol::vector` returns** (e.g. `GetAllObjArray1`) break `pairs()` and may be 0-indexed — wrap them with `DX.Util.userdataToTable` before iterating, or use `ipairs` where the function documents it.
+- **Maintained `DX.*` wrappers return neutral values on transient native-call failures** (`false`, `nil`, `0`, or `{}` as documented). Direct `API.*` calls outside DX still need their own guards.
 - **`Player.Animation` / `API.CheckAnim` go stale** during channeling, and movement flags such as `ReadPlayerMovin2` can stay latched — never gate progress or movement on those reads alone. Use `DX.State` or position deltas (below).
 
 ## Module index
@@ -79,7 +87,7 @@ end, { consoleFile = "miner_console.txt" })
 | `DX.Wait` | `sleep`, `randomSleep`, `forCondition`, `ticks`, `forAnimation`, `forCoords` |
 | `DX.State` | `itemCount`, `objectsPresent`, `newTracker` — progress/channel detection; tracker methods `sample`, `idleSec`, `isActive`, `isChanneling`, `waitForProgress` |
 | `DX.Interface` | `isWorldSelectionOpen`, `isCraftingOpen`, `isChooseOptionOpen`, `isCookingOpen`, `isSmeltingOpen`, `isTeleportSeedOpen`, `isNoneOpen`, `openInventory`, `openLootWindow`, `lootAll`, `loadActionBar` |
-| `DX.Inventory` | Maintained inventory-class wrappers: `isOpen`, `isFull`, `isEmpty`, `freeSpaces`, `contains`, `containsAll`, `containsAny`, `items`, `get`, `first`, `count`, named `action`, `rawAction`, `eat`, `use`, `rub`, `equip`, `drop`, `note`, `useOn`, `hasFood` |
+| `DX.Inventory` | Maintained inventory-class wrappers: `isOpen`, `isFull`, `isEmpty`, `freeSpaces`, `contains`, `containsAll`, `containsAny`, `items`, `get`, `first`, `count`, named `action`, `rawAction`, `eat`, `use`, `rub`, `equip`, `drop`, `note`, `useOn`, `hasFood`; read calls share the per-tick `DX.Scan` inventory window |
 | `DX.Equipment` | Maintained equipment-class wrappers: `isOpen`, `open`, `contains`, `containsAny`, `items`, `get(slot)`, `id(slot)`, `xp(slot)`, named `action`, `rawAction`, `unequip` |
 | `DX.Perks` | Augmented-item/perk reads: `allItems`, `equipmentItems`, `inventoryItems`, `isEquipped`, `isInInventory`, `mainhand`, `offhand`, `chest`, `legs`, `itemInSlot`, `itemXp`, `itemLevel`, `findItems`, `id` |
 | `DX.Player` | `coordInArea`, `inArea`, `inRect`, `hasTarget`, `targetId`, `isTargeting`, `isTargetingId`, `waitForTarget`, `waitForTargetId`, `moveAndAttack`, `isAuraActive` |

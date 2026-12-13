@@ -2,7 +2,7 @@
 
 `devexitylib` is a unified Lua helper library for RuneScape 3 MemoryError scripts. It wraps the bot-provided client API in a single `DX` namespace with safer entity scans, wall-clock waits, state tracking, banking, inventory/equipment/perk/familiar helpers, walking, interfaces, sessions, GUI utilities, and compatibility shims for older scripts.
 
-Current release: **v1.5.1**
+Current release: **v1.5.2**
 
 Full module reference and examples: [Lua_Scripts/devexitylib/README.md](Lua_Scripts/devexitylib/README.md)
 
@@ -18,19 +18,25 @@ Copy the contents of this repository's `Lua_Scripts` directory into your MemoryE
 Then load the library from a script:
 
 ```lua
+local API = require("api")
 local DX = require("devexitylib")
 
-DX.run(function()
-    if DX.Inventory.isFull() then
-        print("Inventory is full")
-    end
+-- MemoryError's Script Manager only lists scripts containing this literal
+-- loop pattern. DX.run still owns the real loop; this wrapper runs it once.
+while (API.Read_LoopyLoop()) do
+    DX.run(function()
+        if DX.Inventory.isFull() then
+            print("Inventory is full")
+        end
 
-    if DX.Perks.isEquipped("Honed") then
-        print("Honed is active")
-    end
+        if DX.Perks.isEquipped("Honed") then
+            print("Honed is active")
+        end
 
-    DX.Wait.ticks(1)
-end, { consoleFile = "my_script_console.txt" })
+        DX.Wait.ticks(1)
+    end, { consoleFile = "my_script_console.txt" })
+    break
+end
 ```
 
 ## Repository layout
@@ -45,12 +51,12 @@ Private/local scripts are intentionally not part of this public repository.
 
 ## Highlights
 
-- Guarded wrappers around the maintained client `Inventory`, `Equipment`, `Perks`, and `Familiars` classes.
-- Memoized object/NPC/ground-item scans with direct verified action dispatch.
+- Guarded wrappers around the maintained client `Inventory`, `Equipment`, `Perks`, and `Familiars` classes, plus transient-failure neutral returns across the maintained hot paths.
+- Memoized object/NPC/ground-item scans and shared per-tick inventory reads with direct verified action dispatch.
 - Position-delta and XP/inventory progress tracking that avoids stale animation/movement reads.
 - Bank, lodestone, walking, interface, dialog, consumable, prayer, necromancy, and summoning helpers.
 - Session statistics, events, ImGui helpers, and per-character JSON configuration.
-- Compatibility access to vendored Spectre011 libraries and Sonson's Player Manager.
+- Compatibility access to vendored Spectre011 libraries and Sonson's Player Manager, plus guarded shims for legacy `api.lua` names.
 
 ## Credits and license
 
