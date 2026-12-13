@@ -2,7 +2,7 @@
 #Script Name:   <devexitylib.lua>
 # Description:  <Unified RS3 helper library: utilities, waits, state, interfaces, entities, walking, dialog, sessions, GUI, prayers, necromancy, lodestones, bank, herblore, vendored Spectre libs and data tables>
 # Autor:        <Devexity>
-# Version:      <1.5.1>
+# Version:      <1.5.2>
 # Datum:        <2026.12.11>
 
 CREDITS — code in this file from other authors (see each SECTION header):
@@ -50,6 +50,20 @@ local function sleepWall(seconds)
         local ms = math.min(100, math.max(1, math.ceil(remaining * 1000)))
         pcall(API.RandomSleep2, ms, 0, 0)
     end
+end
+
+-- Central guarded API dispatch for DX-owned wrappers. Client calls can fail
+-- transiently during teleports/interface rebuilds; wrappers should return the
+-- documented neutral value instead of taking down an entire script loop.
+local function callAPI(fn, ...)
+    if type(fn) ~= "function" then return nil end
+    local ok, result = pcall(fn, ...)
+    if not ok then return nil end
+    return result
+end
+
+local function callAPIBool(fn, ...)
+    return callAPI(fn, ...) == true
 end
 
 -- Client API compat shims (api.lua regenerated 2026-12-02 renamed these).
@@ -189,7 +203,7 @@ end
 
 local DX = {}
 
-DX.VERSION = "1.5.1"
+DX.VERSION = "1.5.2"
 DX.API = API
 
 math.randomseed(os.time())
@@ -1394,7 +1408,7 @@ end
 local stateToTable -- fwd decl: DX.Game.handleRandomEvents uses it; defined in DX.State section
 
 DX.Game = {}
-DX.Game.randomEventScanInterval = 1.0 -- seconds between full random-event scans
+DX.Game.randomEventScanInterval = 3.0 -- seconds between full random-event scans
 
 local stateFailCount = 0
 local lastAfkTime = os.time()
@@ -1410,29 +1424,29 @@ end
 
 ---@return boolean
 function DX.Game.isLoggedIn()
-    return API.GetGameState2() == 3
+    return callAPI(API.GetGameState2) == 3
 end
 
 ---@return boolean
 function DX.Game.isRunning()
-    return API.Read_LoopyLoop() and DX.Game.isLoggedIn()
+    return callAPI(API.Read_LoopyLoop) == true and DX.Game.isLoggedIn()
 end
 
 ---@return boolean
 function DX.Game.stateChecks()
-    local state = API.GetGameState2()
+    local state = callAPI(API.GetGameState2)
     if state ~= 3 and stateFailCount > 5 then
         print('not logged in after multiple checks')
-        API.Write_LoopyLoop(false)
+        pcall(API.Write_LoopyLoop, false)
         return false
     elseif state ~= 3 then
-        DX.Wait.forCondition(function() return API.GetGameState2() == 3 end, 5, 'state change to 3', { stateChecks = false })
+        DX.Wait.forCondition(function() return callAPI(API.GetGameState2) == 3 end, 5, 'state change to 3', { stateChecks = false })
         print('not logged in ' .. tostring(stateFailCount))
         stateFailCount = stateFailCount + 1
     else
         stateFailCount = 0
     end
-    if not API.Read_LoopyLoop() then
+    if callAPI(API.Read_LoopyLoop) ~= true then
         print('LoopyLoop is false')
         return false
     end
@@ -1448,7 +1462,7 @@ function DX.Game.antiIdle(maxIdleMinutes)
     end
     local timeDiff = os.difftime(os.time(), lastAfkTime)
     if timeDiff > afkThreshold then
-        API.PIdle2()
+        pcall(API.PIdle2)
         lastAfkTime = os.time()
         afkThreshold = randomAfkThreshold(maxIdleMinutes)
         return true
@@ -1468,7 +1482,7 @@ function DX.Game.handleRandomEvents()
     if F_obj ~= nil and #F_obj > 0 then
         print("Random event object detected: trying to click")
         DX.Wait.randomSleep(1000)
-        if API.DoAction_NPC__Direct(0x29, API.OFF_ACT_InteractNPC_route, F_obj[1]) then
+        if callAPIBool(API.DoAction_NPC__Direct, 0x29, API.OFF_ACT_InteractNPC_route, F_obj[1]) then
             DX.Wait.randomSleep(1000)
             return true
         end
@@ -1498,7 +1512,7 @@ function DX.Wait.sleep(ms, jitterMin, jitterMax)
     else
         ms = ms + jmin
     end
-    API.RandomSleep2(ms, 0, 0)
+    pcall(API.RandomSleep2, ms, 0, 0)
 end
 
 ---@param ms number
@@ -1544,17 +1558,18 @@ function DX.Wait.forCondition(cond, timeoutSec, label, opts)
             end
         end
 
-        if nowWall() - startTime >= timeoutSec then
+        local now = nowWall()
+        if now - startTime >= timeoutSec then
             if not quiet then
                 print("Stopped waiting for " .. label .. " after " .. timeoutSec .. " seconds.")
             end
             return false
         end
-        if randomEvents and nowWall() - lastRandomEventCheck >= 1.0 then
-            API.DoRandomEvents()
-            lastRandomEventCheck = nowWall()
+        if randomEvents and now - lastRandomEventCheck >= (DX.Game.randomEventScanInterval or 3.0) then
+            pcall(DX.Game.handleRandomEvents)
+            lastRandomEventCheck = now
         end
-        if checkLoopy and not API.Read_LoopyLoop() then
+        if checkLoopy and callAPI(API.Read_LoopyLoop) ~= true then
             if not quiet then
                 print("Script exited - breaking sleep.")
             end
@@ -1566,17 +1581,17 @@ function DX.Wait.forCondition(cond, timeoutSec, label, opts)
             end
             return false
         end
-        API.RandomSleep2(50, 0, 0)
+        pcall(API.RandomSleep2, 50, 0, 0)
     end
 end
 
 ---@param n number
 ---@return number ticks elapsed, or 0 if the script stopped running
 function DX.Wait.ticks(n)
-    local currentTick = API.Get_tick()
+    local currentTick = callAPI(API.Get_tick) or 0
     local target = currentTick + n
     while target >= currentTick do
-        currentTick = API.Get_tick()
+        currentTick = callAPI(API.Get_tick) or currentTick
         DX.Wait.sleep(10, 0, 0)
         if not DX.Game.isRunning() then
             return 0
@@ -1593,10 +1608,10 @@ function DX.Wait.forAnimation(animId, timeoutSec)
     timeoutSec = timeoutSec or 5
     local start = os.time()
     while os.time() - start < timeoutSec do
-        if not (API.Read_LoopyLoop() and API.PlayerLoggedIn()) then
+        if not (callAPI(API.Read_LoopyLoop) == true and callAPI(API.PlayerLoggedIn) == true) then
             return false
         end
-        if API.ReadPlayerAnim() == animId then
+        if callAPI(API.ReadPlayerAnim) == animId then
             return true
         end
         DX.Wait.sleep(50, 50, 50)
@@ -1613,10 +1628,10 @@ function DX.Wait.forCoords(coord, threshold, timeoutSec)
     timeoutSec = timeoutSec or 5
     local start = os.time()
     while os.time() - start < timeoutSec do
-        if not (API.Read_LoopyLoop() and API.PlayerLoggedIn()) then
+        if not (callAPI(API.Read_LoopyLoop) == true and callAPI(API.PlayerLoggedIn) == true) then
             return false
         end
-        if API.PInAreaF2(coord, threshold) then
+        if callAPI(API.PInAreaF2, coord, threshold) == true then
             return true
         end
         DX.Wait.sleep(50, 50, 50)
@@ -1753,12 +1768,11 @@ local function inventoryItemCount(item)
     return (ok and tonumber(count)) or 0
 end
 
----@return table|nil { id -> qty }, table|nil { id -> name }
-local function stateInvSnapshot()
+local function readStateInvSnapshot()
     local ok, items = pcall(function() return Inventory:GetItems() end)
-    if not ok or items == nil then return nil, nil end
+    if not ok or items == nil then return { map = nil, names = nil } end
     items = stateToTable(items)
-    if type(items) ~= "table" then return nil, nil end
+    if type(items) ~= "table" then return { map = nil, names = nil } end
     local map, names = {}, {}
     for _, it in pairs(items) do
         if type(it) == "table" then
@@ -1770,7 +1784,21 @@ local function stateInvSnapshot()
             end
         end
     end
-    return map, names
+    return { map = map, names = names }
+end
+
+---@return table|nil { id -> qty }, table|nil { id -> name }
+local function stateInvSnapshot()
+    -- Inventory:GetItems is a full container scan. Reuse it for the same
+    -- per-tick window as entity scans; inventory mutators flush DX.Scan below.
+    local read
+    if DX.Scan ~= nil and DX.Scan.get ~= nil then
+        read = DX.Scan.get("inventory:snapshot", readStateInvSnapshot)
+    else
+        read = readStateInvSnapshot()
+    end
+    if type(read) ~= "table" then return nil, nil end
+    return read.map, read.names
 end
 
 ---@return table|nil { id -> qty } for all inventory items, or nil on read failure
@@ -1914,8 +1942,8 @@ function StateTracker:waitForProgress(timeoutSec)
     local baseline = self.snap or select(1, self:sample())
     local t0 = nowWall()
     while nowWall() - t0 < (timeoutSec or 10) do
-        if not API.Read_LoopyLoop() then return false end
-        API.RandomSleep2(150, 50, 100)
+        if callAPI(API.Read_LoopyLoop) ~= true then return false end
+        pcall(API.RandomSleep2, 150, 50, 100)
         local s = self:sample()
         local prev = baseline
         if (s.x ~= prev.x) or (s.y ~= prev.y) or (s.z ~= prev.z) or invChanged(s.inv, prev.inv) then
@@ -1970,15 +1998,15 @@ function DX.Interface.isNoneOpen()
 end
 
 function DX.Interface.openInventory()
-    if not API.InventoryInterfaceCheckvarbit() then
-        API.KeyboardPress2(0x42, 50, 150)
+    if callAPI(API.InventoryInterfaceCheckvarbit) ~= true then
+        pcall(API.KeyboardPress2, 0x42, 50, 150)
     end
 end
 
 function DX.Interface.openLootWindow()
-    if not API.LootWindowOpen_2() then
-        API.KeyboardPress("\\", 0, 50)
-        API.RandomSleep2(600, 100, 200)
+    if callAPI(API.LootWindowOpen_2) ~= true then
+        pcall(API.KeyboardPress, "\\", 0, 50)
+        pcall(API.RandomSleep2, 600, 100, 200)
     end
 end
 
@@ -1998,18 +2026,18 @@ function DX.Interface.lootAll(opts)
             if not okTile or playerTile == nil then return nil end
             tile = playerTile
         end
-        if API.DoAction_Loot_p(opts.ids or {}, opts.names or {}, opts.maxdist or 20,
+        if callAPIBool(API.DoAction_Loot_p, opts.ids or {}, opts.names or {}, opts.maxdist or 20,
             tile, opts.radius or 20, opts.options) then
             return true
         end
     end
     DX.Interface.openLootWindow()
-    if not API.LootWindowOpen_2() then return end
+    if callAPI(API.LootWindowOpen_2) ~= true then return end
     local okLoot, rawLoot = pcall(API.LootWindow_GetData)
     local data = okLoot and stateToTable(rawLoot) or nil
     local first = data and (data[1] or data[0])
     if first and (first.itemid1 or 0) > 0 then
-        API.DoAction_LootAll_Button()
+        pcall(API.DoAction_LootAll_Button)
     end
 end
 
@@ -2042,7 +2070,7 @@ function DX.Interface.loadActionBar(n)
     elseif n >= 16 and n <= 18 then
         selected.id = n - 10
     end
-    return API.DoAction_Interface(0xffffffff, 0xffffffff, selected.id, 1430, selected.number, -1, selected.offset)
+    return callAPIBool(API.DoAction_Interface, 0xffffffff, 0xffffffff, selected.id, 1430, selected.number, -1, selected.offset)
 end
 
 ----------------------------------------------------------------------------------------------------
@@ -2071,6 +2099,50 @@ end
 
 DX.Inventory = {}
 
+local function invalidateDXState()
+    if DX.Scan ~= nil and DX.Scan.flush ~= nil then DX.Scan.flush() end
+end
+
+local function inventoryItems()
+    local function read()
+        return normalizedClassArray(callClassMethod(Inventory, "GetItems"))
+    end
+    if DX.Scan ~= nil and DX.Scan.get ~= nil then
+        return DX.Scan.get("inventory:items", read)
+    end
+    return read()
+end
+
+local function inventoryEntryMatches(entry, item)
+    if type(item) == "table" and (item.id or item.item_id) then
+        item = item.id or item.item_id
+    end
+    if type(item) == "number" then
+        return tonumber(entry.id or entry.item_id or entry.itemid1) == item
+    end
+    if type(item) == "string" then
+        local name = string.lower(tostring(entry.name or entry.item_name or entry.textitem or ""))
+        return name == string.lower(item)
+    end
+    return false
+end
+
+local function inventoryEntries(item)
+    local out = {}
+    for _, entry in pairs(inventoryItems()) do
+        if type(entry) == "table" and inventoryEntryMatches(entry, item) then
+            out[#out + 1] = entry
+        end
+    end
+    return out
+end
+
+local function inventoryAction(method, ...)
+    local result = callClassMethod(Inventory, method, ...)
+    invalidateDXState()
+    return result == true
+end
+
 ---@return boolean
 function DX.Inventory.isOpen()
     return callClassMethod(Inventory, "IsOpen") == true
@@ -2078,7 +2150,7 @@ end
 
 ---@return boolean
 function DX.Inventory.isFull()
-    return callClassMethod(Inventory, "IsFull") == true
+    return DX.Inventory.freeSpaces() == 0
 end
 
 ---@return boolean
@@ -2088,23 +2160,30 @@ end
 
 ---@return number free slots, -1 on read failure
 function DX.Inventory.freeSpaces()
-    local count = callClassMethod(Inventory, "FreeSpaces")
-    if tonumber(count) then return tonumber(count) end
-    count = callClassMethod(Inventory, "Invfreecount")
-    return tonumber(count) or -1
+    local function read()
+        local count = callClassMethod(Inventory, "FreeSpaces")
+        if tonumber(count) then return tonumber(count) end
+        count = callClassMethod(Inventory, "Invfreecount")
+        return tonumber(count) or -1
+    end
+    if DX.Scan ~= nil and DX.Scan.get ~= nil then
+        return DX.Scan.get("inventory:freeSpaces", read)
+    end
+    return read()
 end
 
 ---@param item number|string|table
 ---@return boolean
 function DX.Inventory.contains(item)
-    return callClassMethod(Inventory, "Contains", item) == true
+    if type(item) == "table" and item.id == nil and item.item_id == nil then
+        return DX.Inventory.containsAll(item)
+    end
+    return DX.Inventory.first(item) ~= nil
 end
 
 ---@param items table
 ---@return boolean
 function DX.Inventory.containsAll(items)
-    local result = callClassMethod(Inventory, "ContainsAll", items)
-    if result ~= nil then return result == true end
     for _, item in ipairs(items or {}) do
         if not DX.Inventory.contains(item) then return false end
     end
@@ -2114,8 +2193,6 @@ end
 ---@param items table
 ---@return boolean
 function DX.Inventory.containsAny(items)
-    local result = callClassMethod(Inventory, "ContainsAny", items)
-    if result ~= nil then return result == true end
     for _, item in ipairs(items or {}) do
         if DX.Inventory.contains(item) then return true end
     end
@@ -2124,19 +2201,19 @@ end
 
 ---@return table InventoryItem[] normalized to a Lua array; empty on read failure
 function DX.Inventory.items()
-    return normalizedClassArray(callClassMethod(Inventory, "GetItems"))
+    return inventoryItems()
 end
 
 ---@param item number|string
 ---@return table InventoryItem[] matching items; empty when absent or unreadable
 function DX.Inventory.get(item)
-    return normalizedClassArray(callClassMethod(Inventory, "GetItem", item))
+    return inventoryEntries(item)
 end
 
 ---@param item number|string
 ---@return table|nil first matching InventoryItem
 function DX.Inventory.first(item)
-    local items = DX.Inventory.get(item)
+    local items = inventoryEntries(item)
     return items[1] or items[0]
 end
 
@@ -2153,13 +2230,12 @@ function DX.Inventory.count(item)
         end
         return total
     end
-    local count = callClassMethod(Inventory, "GetItemAmount", item)
-    if tonumber(count) then return tonumber(count) end
-    if type(item) == "number" then
-        local stateCount = DX.State.itemCount(item)
-        return stateCount >= 0 and stateCount or 0
+
+    local total = 0
+    for _, entry in ipairs(inventoryEntries(item)) do
+        total = total + (tonumber(entry.amount or entry.item_stack or entry.itemid1_size) or 1)
     end
-    return 0
+    return total
 end
 
 ---Perform a named inventory action resolved from the item cache ("Fill", "Eat", "Drop", ...).
@@ -2168,7 +2244,7 @@ end
 ---@return boolean
 function DX.Inventory.action(item, action)
     if type(action) ~= "string" or action == "" then return false end
-    return callClassMethod(Inventory, "DoActionItem", item, action) == true
+    return inventoryAction("DoActionItem", item, action)
 end
 
 ---Perform a raw inventory action when the numeric action/offset are already known.
@@ -2178,50 +2254,50 @@ end
 ---@return boolean
 function DX.Inventory.rawAction(item, action, offset)
     if type(action) ~= "number" or offset == nil then return false end
-    return callClassMethod(Inventory, "DoAction", item, action, offset) == true
+    return inventoryAction("DoAction", item, action, offset)
 end
 
 ---@param item number|string
 ---@return boolean
 function DX.Inventory.eat(item)
-    return callClassMethod(Inventory, "Eat", item) == true
+    return inventoryAction("Eat", item)
 end
 
 ---@param item number|string
 ---@return boolean
 function DX.Inventory.use(item)
-    return callClassMethod(Inventory, "Use", item) == true
+    return inventoryAction("Use", item)
 end
 
 ---@param item number|string
 ---@return boolean
 function DX.Inventory.rub(item)
-    return callClassMethod(Inventory, "Rub", item) == true
+    return inventoryAction("Rub", item)
 end
 
 ---@param item number|string
 ---@return boolean
 function DX.Inventory.equip(item)
-    return callClassMethod(Inventory, "Equip", item) == true
+    return inventoryAction("Equip", item)
 end
 
 ---@param item number|string
 ---@return boolean
 function DX.Inventory.drop(item)
-    return callClassMethod(Inventory, "Drop", item) == true
+    return inventoryAction("Drop", item)
 end
 
 ---@param item number|string
 ---@return boolean
 function DX.Inventory.note(item)
-    return callClassMethod(Inventory, "NoteItem", item) == true
+    return inventoryAction("NoteItem", item)
 end
 
 ---@param source number|string
 ---@param target number|string
 ---@return boolean
 function DX.Inventory.useOn(source, target)
-    return callClassMethod(Inventory, "UseItemOnItem", source, target) == true
+    return inventoryAction("UseItemOnItem", source, target)
 end
 
 ---@return boolean true if any unnoted food with a positive healing value is held
@@ -2478,17 +2554,17 @@ end
 ---@param rect table {x1, x2, y1, y2}
 ---@return boolean
 function DX.Player.inRect(rect)
-    return API.PInArea21(rect.x1, rect.x2, rect.y1, rect.y2)
+    return callAPIBool(API.PInArea21, rect.x1, rect.x2, rect.y1, rect.y2)
 end
 
 ---@return boolean
 function DX.Player.hasTarget()
-    return API.Local_PlayerInterActingWith_Id() ~= 0
+    return DX.Player.targetId() ~= 0
 end
 
 ---@return number
 function DX.Player.targetId()
-    return API.Local_PlayerInterActingWith_Id()
+    return tonumber(callAPI(API.Local_PlayerInterActingWith_Id)) or 0
 end
 
 ---@param name string
@@ -2505,14 +2581,14 @@ end
 ---@param id number
 ---@return boolean
 function DX.Player.isTargetingId(id)
-    return API.Local_PlayerInterActingWith_Id() == id
+    return DX.Player.targetId() == id
 end
 
 ---@param loops number
 ---@return number interacting id, or 0
 function DX.Player.waitForTarget(loops)
     for _ = loops, 0, -1 do
-        local interact = API.Local_PlayerInterActingWith_Id()
+        local interact = DX.Player.targetId()
         if interact ~= 0 then
             return interact
         end
@@ -2526,7 +2602,7 @@ end
 ---@return boolean
 function DX.Player.waitForTargetId(id, loops)
     for _ = loops, 0, -1 do
-        local interact = API.Local_PlayerInterActingWith_Id()
+        local interact = DX.Player.targetId()
         if interact == id then
             return true
         end
@@ -2547,10 +2623,10 @@ end
 ---@param tile WPOINT
 ---@param npcId number
 function DX.Player.moveAndAttack(tile, npcId)
-    API.DoAction_Tile(tile)
-    API.RandomSleep2(600, 0, 50)
+    callAPI(API.DoAction_Tile, tile)
+    pcall(API.RandomSleep2, 600, 0, 50)
     DX.Walk.waitSettled(2, 2)
-    API.DoAction_NPC(0x2a, API.OFF_ACT_AttackNPC_route, { npcId }, 50)
+    callAPIBool(API.DoAction_NPC, 0x2a, API.OFF_ACT_AttackNPC_route, { npcId }, 50)
 end
 
 ---@return boolean
@@ -2610,8 +2686,7 @@ end
 function DX.Ability.use(x)
     local ab = resolveAbility(x)
     if abilityReady(ab) then
-        API.DoAction_Ability_Direct(ab, 1, API.OFF_ACT_GeneralInterface_route)
-        return true
+        return callAPIBool(API.DoAction_Ability_Direct, ab, 1, API.OFF_ACT_GeneralInterface_route)
     end
     return false
 end
@@ -2621,8 +2696,7 @@ end
 function DX.Ability.useSpecial(x)
     local ab = resolveAbility(x)
     if abilityReady(ab) then
-        API.DoAction_Ability_Direct(ab, 0, API.OFF_ACT_Bladed_interface_route)
-        return true
+        return callAPIBool(API.DoAction_Ability_Direct, ab, 0, API.OFF_ACT_Bladed_interface_route)
     end
     return false
 end
@@ -2683,7 +2757,7 @@ end
 function DX.Ability.surge()
     local surgeAB = resolveAbility("Surge")
     if abilityReady(surgeAB) then
-        return API.DoAction_Ability_Direct(surgeAB, 1, API.OFF_ACT_GeneralInterface_route)
+        return callAPIBool(API.DoAction_Ability_Direct, surgeAB, 1, API.OFF_ACT_GeneralInterface_route)
     end
     return false
 end
@@ -2692,7 +2766,7 @@ end
 ---@return boolean
 function DX.Ability.dive(tile)
     if DX.Ability.canUse("Dive") then
-        return API.DoAction_Dive_Tile(tile)
+        return callAPIBool(API.DoAction_Dive_Tile, tile)
     end
     return false
 end
@@ -2706,7 +2780,7 @@ end
 
 ---@return boolean
 function DX.Prayer.toggleTab()
-    return API.DoAction_Interface(0xc2, 0xffffffff, 1, 1432, 5, 5, API.OFF_ACT_GeneralInterface_route)
+    return callAPIBool(API.DoAction_Interface, 0xc2, 0xffffffff, 1, 1432, 5, 5, API.OFF_ACT_GeneralInterface_route)
 end
 
 ---@return boolean
@@ -2790,7 +2864,7 @@ function DX.Prayer.restore(thresholdPercent)
     local elvenType = type(elvenCD)
     if not ((elvenType == "table" or elvenType == "userdata") and elvenCD.found) and (tonumber(elvenFound) or 0) > 0 then
         print(string.format("[DX] prayer %d%% - using elven shard", pray))
-        API.DoAction_Inventory1(DX.Data.DebuffIds.ElvenShard, 0, 1, API.OFF_ACT_GeneralInterface_route)
+        callAPI(API.DoAction_Inventory1, DX.Data.DebuffIds.ElvenShard, 0, 1, API.OFF_ACT_GeneralInterface_route)
         return true
     end
     local restores = 0
@@ -2799,7 +2873,7 @@ function DX.Prayer.restore(thresholdPercent)
     end
     if restores > 0 then
         print(string.format("[DX] prayer %d%% - drinking super restore (%d doses left)", pray, restores))
-        API.DoAction_Inventory2(DX.Data.Potions.SuperRestore, 0, 1, API.OFF_ACT_GeneralInterface_route)
+        callAPI(API.DoAction_Inventory2, DX.Data.Potions.SuperRestore, 0, 1, API.OFF_ACT_GeneralInterface_route)
         return true
     end
     print("[DX] prayer low but NO super restores in inventory")
@@ -2867,7 +2941,7 @@ function DX.Magic.highAlch(items)
     for _, item in pairs(items) do
         if inventoryItemCount(item) > 0 then
             if DX.Ability.useSpecial("High Level Alchemy") then
-                if API.DoAction_Inventory2({ item }, 0, 0, API.OFF_ACT_GeneralInterface_route1) then
+                if callAPIBool(API.DoAction_Inventory2, { item }, 0, 0, API.OFF_ACT_GeneralInterface_route1) then
                     return true
                 end
             end
@@ -2882,7 +2956,7 @@ function DX.Magic.disassemble(items)
     for _, item in pairs(items) do
         if inventoryItemCount(item) > 0 then
             if DX.Ability.useSpecial("Disassemble") then
-                if API.DoAction_Inventory2({ item }, 0, 0, API.OFF_ACT_GeneralInterface_route1) then
+                if callAPIBool(API.DoAction_Inventory2, { item }, 0, 0, API.OFF_ACT_GeneralInterface_route1) then
                     return true
                 end
             end
@@ -2911,9 +2985,9 @@ function DX.Consumables.eat(foodIds, thresholdPercent)
     if okFoodAB and (abType == "table" or abType == "userdata") and (ab.id or 0) > 0 then
         print(string.format("[DX] hp %d%% - eating", hp))
         if ab.hotkey ~= nil and ab.hotkey ~= 0 then
-            API.KeyboardPress32(ab.hotkey, 0)
+            pcall(API.KeyboardPress32, ab.hotkey, 0)
         else
-            API.DoAction_Ability_Direct(ab, 1, API.OFF_ACT_GeneralInterface_route)
+            callAPI(API.DoAction_Ability_Direct, ab, 1, API.OFF_ACT_GeneralInterface_route)
         end
         lastEatAttempt = currentTick
         return true
@@ -2923,9 +2997,9 @@ function DX.Consumables.eat(foodIds, thresholdPercent)
     if okFoodSlot and (slotType == "table" or slotType == "userdata") and (slot.id or 0) > 0 then
         print(string.format("[DX] hp %d%% - eating (item slot %s)", hp, tostring(slot.id)))
         if slot.hotkey ~= nil and slot.hotkey ~= 0 then
-            API.KeyboardPress32(slot.hotkey, 0)
+            pcall(API.KeyboardPress32, slot.hotkey, 0)
         else
-            API.DoAction_Ability_Direct(slot, 1, API.OFF_ACT_GeneralInterface_route)
+            callAPI(API.DoAction_Ability_Direct, slot, 1, API.OFF_ACT_GeneralInterface_route)
         end
         lastEatAttempt = currentTick
         return true
@@ -2968,7 +3042,7 @@ function DX.Consumables.drinkOverload()
     for _, id in ipairs(DX.Data.Potions.Overload) do
         if inventoryItemCount(id) > 0 then
             print(string.format("[DX] overload expired - drinking dose (id %d)", id))
-            return API.DoAction_Inventory2(DX.Data.Potions.Overload, 0, 1, API.OFF_ACT_GeneralInterface_route)
+            return callAPIBool(API.DoAction_Inventory2, DX.Data.Potions.Overload, 0, 1, API.OFF_ACT_GeneralInterface_route)
         end
     end
     if os.time() - lastOvlWarn >= 30 then
@@ -2985,7 +3059,7 @@ function DX.Consumables.drink(potionIds, buffId)
     if ok and buff ~= nil and buff.found then
         return false
     end
-    return API.DoAction_Inventory2(potionIds, 0, 1, API.OFF_ACT_GeneralInterface_route)
+    return callAPIBool(API.DoAction_Inventory2, potionIds, 0, 1, API.OFF_ACT_GeneralInterface_route)
 end
 
 ---@param requirements table[] {{items={...}, count=n}, ...}
@@ -3294,33 +3368,33 @@ end
 function DX.Summoning.renewAtWarRetreat(pouchId)
     if not DX.Player.inRect(DX.Data.Locations.WarRetreat) then
         DX.WarRetreat.teleport()
-        API.RandomSleep2(1200, 600, 1200)
+        pcall(API.RandomSleep2, 1200, 600, 1200)
         DX.Walk.waitSettled()
     end
-    if API.GetSummoningPoints_() < 300 then
-        API.DoAction_Object1(0x3d, API.OFF_ACT_GeneralObject_route0, { DX.Data.Objects.WarAltar }, 50)
-        API.RandomSleep2(600, 0, 0)
-        API.WaitUntilMovingandAnimEnds()
-        API.RandomSleep2(1200, 0, 0)
+    if (callAPI(API.GetSummoningPoints_) or 0) < 300 then
+        callAPI(API.DoAction_Object1, 0x3d, API.OFF_ACT_GeneralObject_route0, { DX.Data.Objects.WarAltar }, 50)
+        pcall(API.RandomSleep2, 600, 0, 0)
+        callAPI(API.WaitUntilMovingandAnimEnds)
+        pcall(API.RandomSleep2, 1200, 0, 0)
     end
-    if not API.BankOpen2() then
-        API.DoAction_Object1(0x2e, API.OFF_ACT_GeneralObject_route1, { DX.Data.Objects.WarRetreatBank }, 50)
-        API.RandomSleep2(600, 0, 0)
+    if callAPI(API.BankOpen2) ~= true then
+        callAPI(API.DoAction_Object1, 0x2e, API.OFF_ACT_GeneralObject_route1, { DX.Data.Objects.WarRetreatBank }, 50)
+        pcall(API.RandomSleep2, 600, 0, 0)
         DX.Walk.waitSettled()
     end
-    if API.BankOpen2() then
-        API.KeyboardPress2(0x33, 0, 50)
-        API.RandomSleep2(1000, 500, 1000)
-        API.DoAction_Bank(pouchId, 1, API.OFF_ACT_GeneralInterface_route)
-        API.RandomSleep2(1000, 500, 1000)
-        API.KeyboardPress2(0x1B, 50, 150)
-        API.RandomSleep2(1000, 500, 1000)
+    if callAPI(API.BankOpen2) == true then
+        pcall(API.KeyboardPress2, 0x33, 0, 50)
+        pcall(API.RandomSleep2, 1000, 500, 1000)
+        callAPI(API.DoAction_Bank, pouchId, 1, API.OFF_ACT_GeneralInterface_route)
+        pcall(API.RandomSleep2, 1000, 500, 1000)
+        pcall(API.KeyboardPress2, 0x1B, 50, 150)
+        pcall(API.RandomSleep2, 1000, 500, 1000)
     end
-    if Inventory:InvStackSize(pouchId) < 1 then
+    if (tonumber(callClassMethod(Inventory, "InvStackSize", pouchId)) or 0) < 1 then
         return false
     end
-    API.DoAction_Inventory2({ pouchId }, 0, 1, API.OFF_ACT_GeneralInterface_route)
-    API.RandomSleep2(600, 100, 300)
+    callAPI(API.DoAction_Inventory2, { pouchId }, 0, 1, API.OFF_ACT_GeneralInterface_route)
+    pcall(API.RandomSleep2, 600, 100, 300)
     DX.Walk.waitSettled()
     DX.Interface.openInventory()
     return true
@@ -3347,16 +3421,16 @@ function DX.WarRetreat.prepare(requirements, renewFamiliar, pouchId)
         if not DX.WarRetreat.teleport() then
             return false
         end
-        API.RandomSleep2(4000, 100, 400)
-        API.WaitUntilMovingandAnimEnds()
+        pcall(API.RandomSleep2, 4000, 100, 400)
+        callAPI(API.WaitUntilMovingandAnimEnds)
     end
     if renewFamiliar and DX.Summoning.familiarMinutesLeft() < 5 then
         if not DX.Summoning.renewAtWarRetreat(pouchId) then
             return false
         end
     end
-    API.DoAction_Object_string1(0x33, API.OFF_ACT_GeneralObject_route3, { "Bank chest" }, 50, true)
-    API.RandomSleep2(1200, 0, 200)
+    callAPI(API.DoAction_Object_string1, 0x33, API.OFF_ACT_GeneralObject_route3, { "Bank chest" }, 50, true)
+    pcall(API.RandomSleep2, 1200, 0, 200)
     DX.Walk.waitSettled()
     if not DX.Consumables.hasItems(requirements) then
         return false
@@ -3365,8 +3439,8 @@ function DX.WarRetreat.prepare(requirements, renewFamiliar, pouchId)
         DX.Wait.forCondition(function() return percentRead(API.GetHPrecent) > 90 end, 10, "wait for hp full")
     end
     if percentRead(API.GetPrayPrecent) < 90 then
-        API.DoAction_Object1(0x3d, API.OFF_ACT_GeneralObject_route0, { DX.Data.Objects.WarAltar }, 50)
-        API.RandomSleep2(600, 0, 0)
+        callAPI(API.DoAction_Object1, 0x3d, API.OFF_ACT_GeneralObject_route0, { DX.Data.Objects.WarAltar }, 50)
+        pcall(API.RandomSleep2, 600, 0, 0)
         DX.Wait.forCondition(function() return percentRead(API.GetPrayPrecent) > 90 end, 5, "Wait for prayer")
     end
     return true
@@ -3457,12 +3531,12 @@ function DX.Skilling.noteItem(itemId)
         API.logError("Inventory interface coordinates unavailable for noteItem")
         return false
     end
-    API.DoAction_Interface(0x24, notepaper.item_id, 0, notepaper.item_interface.x,
+    callAPI(API.DoAction_Interface, 0x24, notepaper.item_id, 0, notepaper.item_interface.x,
         notepaper.item_interface.y, notepaper.item_interface.z,
         API.OFF_ACT_Bladed_interface_route)
-    API.DoAction_DontResetSelection()
-    API.RandomSleep2(50, 100, 200)
-    API.DoAction_Interface(0x24, itemToNote.item_id, 0, itemToNote.item_interface.x,
+    callAPI(API.DoAction_DontResetSelection)
+    pcall(API.RandomSleep2, 50, 100, 200)
+    callAPI(API.DoAction_Interface, 0x24, itemToNote.item_id, 0, itemToNote.item_interface.x,
         itemToNote.item_interface.y, itemToNote.item_interface.z,
         API.OFF_ACT_GeneralInterface_route1)
     return true
@@ -3605,7 +3679,7 @@ function DX.Scan.get(key, fn)
 
     local v = fn()
     if scanCache[key] == nil then scanCacheSize = scanCacheSize + 1 end
-    scanCache[key] = { t = nowWall(), v = v }
+    scanCache[key] = { t = now, v = v }
     return v
 end
 
@@ -3615,10 +3689,16 @@ end
 ---@param maxdist number|nil
 ---@param types number[]|nil
 function DX.Scan.key(tag, ids, maxdist, types)
-    local list = type(ids) == "table" and ids or { ids }
-    local parts = {}
-    for i, v in ipairs(list) do parts[i] = tostring(v) end
-    table.sort(parts)
+    local idKey
+    if type(ids) == "table" then
+        local parts = {}
+        for i, v in ipairs(ids) do parts[i] = tostring(v) end
+        table.sort(parts)
+        idKey = table.concat(parts, ",")
+    else
+        idKey = tostring(ids)
+    end
+
     local t = ""
     if type(types) == "table" then
         local tp = {}
@@ -3626,7 +3706,7 @@ function DX.Scan.key(tag, ids, maxdist, types)
         table.sort(tp)
         t = table.concat(tp, ",")
     end
-    return tag .. "|" .. table.concat(parts, ",") .. "|" .. tostring(maxdist) .. "|" .. t
+    return tag .. "|" .. idKey .. "|" .. tostring(maxdist) .. "|" .. t
 end
 
 ----------------------------------------------------------------------------------------------------
@@ -3723,9 +3803,9 @@ function DX.Objects.interact(ids, opts)
     local action, route = actPair(opts.op, opts.action or 0x29, opts.route or API.OFF_ACT_GeneralObject_route0)
     local dist = opts.maxdist or 50
     if opts.tile then
-        return API.DoAction_Object2(action, route, idList(ids), dist, opts.tile, opts.isreachable)
+        return callAPIBool(API.DoAction_Object2, action, route, idList(ids), dist, opts.tile, opts.isreachable)
     end
-    return API.DoAction_Object1(action, route, idList(ids), dist, opts.isreachable)
+    return callAPIBool(API.DoAction_Object1, action, route, idList(ids), dist, opts.isreachable)
 end
 
 ---Interact with an object near a tile (object must be within range OF the tile).
@@ -3738,7 +3818,7 @@ function DX.Objects.interactNear(ids, tile, range, opts)
     opts = opts or {}
     DX.Scan.flush()
     local action, route = actPair(opts.op, opts.action or 0x29, opts.route or API.OFF_ACT_GeneralObject_route0)
-    return API.DoAction_Object_r(action, route, idList(ids), opts.maxdist or 50, tile, range or 0, nil, opts.isreachable)
+    return callAPIBool(API.DoAction_Object_r, action, route, idList(ids), opts.maxdist or 50, tile, range or 0, nil, opts.isreachable)
 end
 
 ---Dispatch an action on an already-found AllObject.
@@ -3750,7 +3830,7 @@ function DX.Objects.direct(obj, op, route)
     if obj == nil then return false end
     DX.Scan.flush()
     local action, r = actPair(op, op, route or API.OFF_ACT_GeneralObject_route0)
-    return API.DoAction_Object_Direct(action, r, obj)
+    return callAPIBool(API.DoAction_Object_Direct, action, r, obj)
 end
 
 ----------------------------------------------------------------------------------------------------
@@ -3824,7 +3904,7 @@ function DX.NPC.interact(ids, opts)
     opts = opts or {}
     DX.Scan.flush()
     local action, route = actPair(opts.op, opts.action or 0x29, opts.route or API.OFF_ACT_InteractNPC_route)
-    return API.DoAction_NPC(action, route, idList(ids), opts.maxdist or 50,
+    return callAPIBool(API.DoAction_NPC, action, route, idList(ids), opts.maxdist or 50,
         opts.tile, opts.ignore_star, opts.health, opts.isreachable)
 end
 
@@ -3836,7 +3916,7 @@ function DX.NPC.interactName(names, opts)
     opts = opts or {}
     DX.Scan.flush()
     local action, route = actPair(opts.op, opts.action or 0x29, opts.route or API.OFF_ACT_InteractNPC_route)
-    return API.DoAction_NPC_str(action, route, names, opts.maxdist or 50,
+    return callAPIBool(API.DoAction_NPC_str, action, route, names, opts.maxdist or 50,
         opts.ignore_star, opts.health, opts.isreachable)
 end
 
@@ -3868,7 +3948,7 @@ function DX.NPC.interactInArea(ids, bottomLeft, topRight, opts)
     opts = opts or {}
     DX.Scan.flush()
     local action, route = actPair(opts.op, opts.action or 0x29, opts.route or API.OFF_ACT_InteractNPC_route)
-    return API.DoAction_NPC_In_Area(action, route, idList(ids), opts.maxdist or 50,
+    return callAPIBool(API.DoAction_NPC_In_Area, action, route, idList(ids), opts.maxdist or 50,
         bottomLeft, topRight, opts.ignore_star, opts.health, opts.isreachable)
 end
 
@@ -3881,7 +3961,7 @@ function DX.NPC.direct(obj, op, route)
     if obj == nil then return false end
     DX.Scan.flush()
     local action, r = actPair(op, op, route or API.OFF_ACT_InteractNPC_route)
-    return API.DoAction_NPC__Direct(action, r, obj)
+    return callAPIBool(API.DoAction_NPC__Direct, action, r, obj)
 end
 
 ----------------------------------------------------------------------------------------------------
@@ -3931,9 +4011,9 @@ function DX.Ground.take(ids, opts)
     local action, route = actPair(opts.op, opts.action or 0x2a, opts.route or API.OFF_ACT_Pickup_route)
     local dist = opts.maxdist or 50
     if opts.tile then
-        return API.DoAction_G_Items_r2(action, route, idList(ids), dist, opts.tile, opts.radius or 0, opts.isreachable)
+        return callAPIBool(API.DoAction_G_Items_r2, action, route, idList(ids), dist, opts.tile, opts.radius or 0, opts.isreachable)
     end
-    return API.DoAction_G_Items1(action, idList(ids), dist, opts.isreachable)
+    return callAPIBool(API.DoAction_G_Items1, action, idList(ids), dist, opts.isreachable)
 end
 
 ---Pick up an already-found ground AllObject.
@@ -3944,7 +4024,7 @@ function DX.Ground.takeDirect(obj, op)
     if obj == nil then return false end
     DX.Scan.flush()
     local action, route = actPair(op or DX.Act.TAKE, 0x2d, API.OFF_ACT_Pickup_route)
-    return API.DoAction_G_Items_Direct(action, route, obj)
+    return callAPIBool(API.DoAction_G_Items_Direct, action, route, obj)
 end
 
 ---Area loot: loot window plus reachable ground items (Dec-2026 client API).
@@ -3959,7 +4039,7 @@ function DX.Ground.loot(opts)
     opts = opts or {}
     local tile = opts.tile or safePlayerCoordfloat()
     if tile == nil then return false end
-    return API.DoAction_Loot_p(opts.ids or {}, opts.names or {}, opts.maxdist or 20,
+    return callAPIBool(API.DoAction_Loot_p, opts.ids or {}, opts.names or {}, opts.maxdist or 20,
         tile, opts.radius or 20, opts.options)
 end
 
@@ -3984,7 +4064,7 @@ end
 ---@return boolean
 function DX.Walk.to(tile, opts)
     opts = opts or {}
-    return API.DoAction_Walker(tile, opts.sleep or 50, opts.isreachable)
+    return callAPIBool(API.DoAction_Walker, tile, opts.sleep or 50, opts.isreachable)
 end
 
 ---Click a tile (minimap/direct click walk).
@@ -3992,14 +4072,14 @@ end
 ---@param isreachable number|nil -1 disabled, 0-16 StarPath reach tolerance
 ---@return boolean
 function DX.Walk.click(tile, isreachable)
-    return API.DoAction_Tile(tile, isreachable)
+    return callAPIBool(API.DoAction_Tile, tile, isreachable)
 end
 
 ---Walk to a tile via StarPath: local A* for near goals, precomputed navpath web for far ones.
 ---@param tile FFPOINT
 ---@return boolean arrived
 function DX.Walk.navigate(tile)
-    return API.StarPathWalker(tile)
+    return callAPIBool(API.StarPathWalker, tile)
 end
 
 ---@param tile FFPOINT
@@ -4007,18 +4087,18 @@ end
 ---@param tolerance number|nil accept any tile within this many tiles of goal
 ---@return boolean
 function DX.Walk.canReach(tile, allowMapLinks, tolerance)
-    return API.StarPathReachable(tile, allowMapLinks, tolerance)
+    return callAPIBool(API.StarPathReachable, tile, allowMapLinks, tolerance)
 end
 
 ---@param name string StarPath location name (e.g. "Grand Exchange")
 ---@return boolean arrived
 function DX.Walk.toLocation(name)
-    return API.StarPathWalkLocation(name)
+    return callAPIBool(API.StarPathWalkLocation, name)
 end
 
 ---@return boolean
 function DX.Walk.isMoving()
-    return API.ReadPlayerMovin2() == true
+    return callAPI(API.ReadPlayerMovin2) == true
 end
 
 ---Wait until the player is within tol tiles of tile (straight-line, same plane checked by caller if needed).
@@ -4046,13 +4126,13 @@ function DX.Walk.waitSettled(ticks, checks, includeAnim)
     ticks = tonumber(ticks) or 10
     checks = math.max(1, math.floor(tonumber(checks) or 3))
     if includeAnim then
-        return API.WaitUntilMovingandAnimEnds(ticks, checks)
+        return callAPIBool(API.WaitUntilMovingandAnimEnds, ticks, checks)
     end
 
     local deadline = nowWall() + (ticks * 0.6)
     local stable = 0
     local lastX, lastY, lastZ
-    while API.Read_LoopyLoop() and nowWall() < deadline do
+    while callAPI(API.Read_LoopyLoop) == true and nowWall() < deadline do
         local ok, pos = pcall(API.PlayerCoordfloat)
         if ok and pos ~= nil then
             local same = lastX ~= nil
@@ -4065,7 +4145,7 @@ function DX.Walk.waitSettled(ticks, checks, includeAnim)
         else
             stable = 0
         end
-        API.RandomSleep2(100, 0, 0)
+        pcall(API.RandomSleep2, 100, 0, 0)
     end
     return false
 end
@@ -4098,34 +4178,34 @@ end
 function DX.Dialog.continue()
     local ok, done = pcall(API.DoContinue_Dialog)
     if ok and done then return true end
-    return API.KeyboardPress31(32, 0, 0) == true
+    return callAPIBool(API.KeyboardPress31, 32, 0, 0)
 end
 
 ---Send spacebar (dialog continue / text advance).
 ---@return boolean
 function DX.Dialog.space()
-    return API.KeyboardPress31(32, 0, 0) == true
+    return callAPIBool(API.KeyboardPress31, 32, 0, 0)
 end
 
 ---Send a dialog numeric key (1-9) to pick a chat option.
 ---@param n number 1-9
 ---@return boolean
 function DX.Dialog.key(n)
-    return API.KeyboardPress31(0x30 + n, 0, 0) == true
+    return callAPIBool(API.KeyboardPress31, 0x30 + n, 0, 0)
 end
 
 ---Pick a chat option by text (partial match ok, acts directly when exact).
 ---@param text string
 ---@return boolean
 function DX.Dialog.option(text)
-    return API.DoDialog_Option(text)
+    return callAPIBool(API.DoDialog_Option, text)
 end
 
 ---Read the option number for a chat option text (0 when absent).
 ---@param text string
 ---@return number
 function DX.Dialog.optionIndex(text)
-    return API.Dialog_Option(text)
+    return tonumber(callAPI(API.Dialog_Option, text)) or 0
 end
 
 ---@param timeoutSec number|nil default 10
@@ -4155,17 +4235,17 @@ end
 ---@param word string search the npc/player sayd text
 ---@return boolean
 function DX.Dialog.said(word)
-    return API.Dialog_compare_sayd(word)
+    return callAPIBool(API.Dialog_compare_sayd, word)
 end
 
 ---@return string npc dialog text
 function DX.Dialog.readNpc()
-    return API.Dialog_Read_NPC()
+    return callAPI(API.Dialog_Read_NPC) or ""
 end
 
 ---@return string player dialog text
 function DX.Dialog.readPlayer()
-    return API.Dialog_Read_Player()
+    return callAPI(API.Dialog_Read_Player) or ""
 end
 
 ----------------------------------------------------------------------------------------------------
@@ -4816,25 +4896,33 @@ function DX.run(stepFn, opts)
     local interval = opts.consoleIntervalSec or 60
     local backoff = opts.onErrorSleepMs or 1000
     local lastSave = os.time()
-    while API.Read_LoopyLoop() do
-        DX.Scan.flush()
-        pcall(DX.Events.pump)
-        if opts.stateChecks ~= false and not DX.Game.stateChecks() then
-            break
-        end
-        if opts.randomEvents ~= false then
-            pcall(DX.Game.handleRandomEvents)
-        end
-        local ok, err = pcall(stepFn)
-        if not ok then
-            API.logError("[DX.run] " .. tostring(err))
-            DX.Wait.sleep(backoff, 100, 200)
+    local loopReadFailures = 0
+    while true do
+        if callAPI(API.Read_LoopyLoop) ~= true then
+            loopReadFailures = loopReadFailures + 1
+            if loopReadFailures >= 3 then break end
+            DX.Wait.sleep(100, 0, 0)
         else
-            DX.Wait.sleep(opts.loopSleepMs or 50, 0, 50)
-        end
-        if consoleFile and (os.time() - lastSave) >= interval then
-            pcall(API.SaveConsoleToFile, consoleFile, false)
-            lastSave = os.time()
+            loopReadFailures = 0
+            DX.Scan.flush()
+            pcall(DX.Events.pump)
+            if opts.stateChecks ~= false and not DX.Game.stateChecks() then
+                break
+            end
+            if opts.randomEvents ~= false then
+                pcall(DX.Game.handleRandomEvents)
+            end
+            local ok, err = pcall(stepFn)
+            if not ok then
+                pcall(API.logError, "[DX.run] " .. tostring(err))
+                DX.Wait.sleep(backoff, 100, 200)
+            else
+                DX.Wait.sleep(opts.loopSleepMs or 50, 0, 50)
+            end
+            if consoleFile and (os.time() - lastSave) >= interval then
+                pcall(API.SaveConsoleToFile, consoleFile, false)
+                lastSave = os.time()
+            end
         end
     end
     if consoleFile then
@@ -4863,13 +4951,13 @@ local function lodestoneTeleport(lode)
     end
     print("Teleporting to lodestone")
     for attempt = 1, 3 do
-        API.DoAction_Interface(0xffffffff, 0xffffffff, 1, 1465, 34, -1, API.OFF_ACT_GeneralInterface_route)
-        API.RandomSleep2(1500, 300, 300)
-        if API.DoAction_Interface(0xffffffff, 0xffffffff, 1, 1092, lode.id, -1, API.OFF_ACT_GeneralInterface_route) then
-            if DX.Wait.forCondition(function() return API.ReadPlayerAnim() > 0 or lodestoneAt(lode) end, 10, "teleport channel start", { randomEvents = false, stateChecks = false }) then
+        callAPI(API.DoAction_Interface, 0xffffffff, 0xffffffff, 1, 1465, 34, -1, API.OFF_ACT_GeneralInterface_route)
+        pcall(API.RandomSleep2, 1500, 300, 300)
+        if callAPIBool(API.DoAction_Interface, 0xffffffff, 0xffffffff, 1, 1092, lode.id, -1, API.OFF_ACT_GeneralInterface_route) then
+            if DX.Wait.forCondition(function() return (callAPI(API.ReadPlayerAnim) or 0) > 0 or lodestoneAt(lode) end, 10, "teleport channel start", { randomEvents = false, stateChecks = false }) then
                 if DX.Wait.forCondition(function() return lodestoneAt(lode) end, 5, "teleported to lodestone", { randomEvents = false, stateChecks = false }) then
                     print("finished waiting for teleport")
-                    API.RandomSleep2(2000, 500, 300)
+                    pcall(API.RandomSleep2, 2000, 500, 300)
                     return true
                 end
                 print("Channel seen but arrival not detected")

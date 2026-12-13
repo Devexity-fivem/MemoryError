@@ -1,6 +1,6 @@
 # devexitylib
 
-Unified RuneScape 3 helper library for MemoryError bot scripts — everything lives under the `DX` namespace. Version 1.5.1.
+Unified RuneScape 3 helper library for MemoryError bot scripts — everything lives under the `DX` namespace. Version 1.5.2.
 
 Requires the bot-provided `api` module (`require("api")`) and client globals (`FFPOINT`, `Interact`, `Inventory`, `Equipment`, `Perks`, ...). No API calls are made at load time, so it is safe to `require` at the top of any script.
 
@@ -392,7 +392,14 @@ Standalone developer utilities vendored under `tools/` — not part of the `DX` 
 
 ## Version
 
-`DX.VERSION` — currently `1.5.1`.
+`DX.VERSION` — currently `1.5.2`.
+
+### 1.5.2 — guarded hot paths and inventory memoization
+
+- **Crash hardening across maintained wrappers**: entity interacts, ground-item/loot actions, walking/pathing, dialog keys/options, player target/area reads, abilities/prayer actions, consumables, interface actions, War's Retreat preparation, lodestone travel, and `DX.run` now return documented neutral values when a native client call fails transiently. `DX.run` also tolerates up to three consecutive `Read_LoopyLoop` read failures before exiting.
+- **Reduced per-tick native-call pressure**: `DX.Inventory` presence/count/item reads share the per-tick `DX.Scan` window with the `DX.State` inventory snapshot and `freeSpaces`; inventory mutators flush the cache after dispatching. `DX.Game.handleRandomEvents` is throttled centrally instead of running on every wait poll.
+- **`DX.Wait.forCondition` no longer double-evaluates hot conditions**, uses `DX.Game.handleRandomEvents` for guarded random-event scans, and keeps transient condition errors non-fatal.
+- Vendored `DX.Bank`, `DX.Quest`, `DX.Spectre`, `DX.Slib`, and tool scripts were intentionally left unchanged.
 
 ### 1.5.1 — legacy API compatibility shims
 
